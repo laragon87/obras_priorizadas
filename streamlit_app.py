@@ -3,12 +3,17 @@
 #
 #  Intro:   VIDEO_OBRAS.mp4 a pantalla completa; al terminar entra solo.
 #  Visor:   mapa MapLibre a pantalla completa. Cada obra se dibuja sobre la red vial (shp)
-#           con movimiento: flujo animado sobre el tramo y un tren de obra de 3 máquinas
-#           (fresadora, terminadora y rodillo) que recorre el tramo dejándolo "pavimentado".
-#           Panel flotante: lista de obras y, al elegir una, sus datos, fotos y videos.
+#           con movimiento: flujo animado sobre el tramo y, en la obra elegida, una animación según su estado:
+#           ejecución = tren de 3 máquinas que pavimenta; finalizada = corte de cinta y tránsito;
+#           licitación = sobre y firma del contrato; neutralizada = valla y obrero "acá no pasa nada".
+#           Filtros por estado y distrito arriba del panel.
+#           El color de cada obra sale de su ESTADO (finalizada, ejecución, licitación, neutralizada).
+#           Panel flotante: lista de obras y, al elegir una, sus datos, el anillo de avance físico
+#           y las imágenes de avance con una barra temporal para recorrerlas por fecha.
 #
-#  Datos:   obras_priorizadas.gpkg (lo genera generar_base_obras.ipynb).
-#           Red vial, provincias y video en MyDrive/TRAMOS_PRIORIZADOS.
+#  Datos:   obras_priorizadas.gpkg en MyDrive/OBRAS_PRIORIZADAS/NUEVO (lo genera generar_base_obras.ipynb
+#           a partir de DISTRITOS, OBRAS_LEANDRO y documentos).
+#           Red vial, provincias y video en MyDrive/TRAMOS_PRIORIZADOS u OBRAS_PRIORIZADAS (como antes).
 # =============================================================================
 import glob
 import hashlib
@@ -44,14 +49,17 @@ CARPETAS = [c for c in [os.environ.get('TABLERO_CARPETA'),
                         f'{MYDRIVE}/TRAMOS_PRIORIZADOS',
                         f'{MYDRIVE}/OBRAS_PRIORIZADAS',
                         os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datos')] if c]
-# Opcional: nombres de distritos de la base de tramos de gestión, si está en Drive
-PATH_DISTRITOS = f'{MYDRIVE}/SISTEMAS_GESTION/tramos_gestion.gpkg'
+# La base nueva (DISTRITOS + OBRAS_LEANDRO + documentos) está en NUEVO. Se busca sólo ahí (y en datos/ del
+# repo, para Streamlit Cloud), para no tomar por error la base vieja de OBRAS_PRIORIZADAS.
+CARPETAS_BASE = [c for c in [os.environ.get('TABLERO_CARPETA'),
+                             f'{MYDRIVE}/OBRAS_PRIORIZADAS/NUEVO',
+                             os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datos')] if c]
 
 
-def buscar(nombre, patron=None):
-    """Primer archivo llamado `nombre` (o que cumpla `patron`) en CARPETAS, hasta 2 niveles de subcarpetas."""
+def buscar(nombre, patron=None, carpetas=None):
+    """Primer archivo llamado `nombre` (o que cumpla `patron`) en las carpetas, hasta 2 niveles de subcarpetas."""
     for patron_i in [nombre] + ([patron] if patron else []):
-        for c in CARPETAS:
+        for c in carpetas or CARPETAS:
             if not os.path.isdir(c):
                 continue
             for nivel in ('', '*/', '*/*/'):
@@ -61,7 +69,7 @@ def buscar(nombre, patron=None):
     return None
 
 
-PATH_BASE       = buscar('obras_priorizadas.gpkg')
+PATH_BASE       = buscar('obras_priorizadas.gpkg', carpetas=CARPETAS_BASE)
 PATH_SHP        = buscar('rutasjson_selLine.shp', '*.shp')
 PATH_PROVINCIAS = buscar('provincias_ign.geojson')
 PATH_VIDEO      = buscar('VIDEO_OBRAS.mp4', '*.mp4')
@@ -73,17 +81,25 @@ INTRO_PAUSA_S   = 0.6     # segundos en el último cuadro antes de entrar
 SENTIDO = 'A'              # sentido de la red del shp que se usa para trazar
 TITULO = 'OBRAS PRIORIZADAS · RED VIAL NACIONAL'
 
-# Color de cada obra según la columna AREAS
-COLORES_AREA = {
-    'OBRAS': '#f59e0b',                          # ámbar
-    'MANTENIMIENTO Y CONSERVACION': '#22d3ee',   # cian
-}
-OTROS_COLORES = ['#a3e635', '#f472b6', '#a78bfa', '#fb7185', '#34d399']
+# Color de cada obra según su ESTADO: (clave que se busca en el texto, leyenda, color principal, tono claro).
+# El color principal pinta el vector, el halo, los extremos y el anillo de avance; el tono claro, el flujo animado.
+COLORES_ESTADO = [
+    ('FINALIZ',   'Finalizada',    '#22c55e', '#bbf7d0'),   # verdes
+    ('EJECUC',    'En ejecución',  '#f97316', '#fed7aa'),   # naranjas
+    ('LICITAC',   'En licitación', '#38bdf8', '#bae6fd'),   # celestes
+    ('NEUTRALIZ', 'Neutralizada',  '#ef4444', '#fecaca'),   # rojos
+]
+COLOR_OTRO_ESTADO = ('Otro estado', '#94a3b8', '#e2e8f0')   # gris, para estados que no estén arriba
+# Animación de la obra elegida según su estado (ver ESCENA en el visor)
+TIPO_ESTADO = {'FINALIZ': 'finalizada', 'EJECUC': 'ejecucion', 'LICITAC': 'licitacion', 'NEUTRALIZ': 'neutralizada'}
 
 MAPA_OSCURO_URL = 'https://tiles.openfreemap.org/styles/dark'
 MAPA_CLARO_URL = 'https://tiles.openfreemap.org/styles/positron'
 MAPLIBRE_URL = 'https://unpkg.com/maplibre-gl@5/dist/maplibre-gl'
 FONDO_INICIAL = 'satelite'          # 'satelite' · 'oscuro' · 'claro'
+# Vista al abrir: caja [[oeste, sur], [este, norte]] en grados. Centrada en Córdoba, con las provincias
+# vecinas y sin países limítrofes. None = encuadrar todas las obras.
+VISTA_INICIAL = [[-68.8, -33.6], [-59.4, -29.2]]
 
 DIST_MAX_SNAP_M = 2000   # aviso si una coordenada queda a más de esto de la ruta
 PUENTE_HUECOS_M = 300    # une cortes de la red de hasta esta distancia
@@ -166,25 +182,28 @@ def youtube_id(url):
     return m[1] if m else None
 
 
-def foto_urls(enlace, did):
-    """Miniatura y versión grande de una foto (Drive: endpoint de miniaturas; si no, el enlace tal cual)."""
+def doc_urls(enlace, did, fecha):
+    """Imagen o video de avance. Drive da miniatura para los dos (en un video, un cuadro) y el visor
+    /preview reproduce cualquiera, así que no hace falta saber de qué tipo es cada archivo."""
     did = did or drive_id(enlace)
     if did:
         base = f'https://drive.google.com/thumbnail?id={did}&sz='
-        return dict(thumb=base + 'w480', full=base + 'w2000', link=enlace)
-    return dict(thumb=enlace, full=enlace, link=enlace)
-
-
-def video_urls(enlace, did):
-    did = did or drive_id(enlace)
-    if did:
-        return dict(embed=f'https://drive.google.com/file/d/{did}/preview',
-                    thumb=f'https://drive.google.com/thumbnail?id={did}&sz=w480', link=enlace)
+        return dict(fecha=fecha, thumb=base + 'w640', full=base + 'w2000',
+                    embed=f'https://drive.google.com/file/d/{did}/preview', link=enlace)
     yt = youtube_id(enlace)
     if yt:
-        return dict(embed=f'https://www.youtube.com/embed/{yt}?autoplay=1',
-                    thumb=f'https://img.youtube.com/vi/{yt}/hqdefault.jpg', link=enlace)
-    return dict(embed=enlace, thumb='', link=enlace)
+        return dict(fecha=fecha, thumb=f'https://img.youtube.com/vi/{yt}/hqdefault.jpg', full='',
+                    embed=f'https://www.youtube.com/embed/{yt}?autoplay=1', link=enlace)
+    return dict(fecha=fecha, thumb=enlace, full=enlace, embed='', link=enlace)
+
+
+def color_estado(estado):
+    """(leyenda, color principal, tono claro, tipo de animación) según el texto del ESTADO."""
+    e = sin_tildes(txt(estado)).upper()
+    for clave, leyenda, color, claro in COLORES_ESTADO:
+        if clave in e:
+            return leyenda, color, claro, TIPO_ESTADO.get(clave, 'otro')
+    return COLOR_OTRO_ESTADO + ('otro',)
 
 
 # -----------------------------------------------------------------------------
@@ -249,42 +268,68 @@ def firma_archivos(*paths):
     return tuple((p, os.path.getmtime(p) if p and os.path.exists(p) else None) for p in paths)
 
 
+def leer_vector(path, log):
+    """gpd.read_file tolerante a tildes en Latin-1 (Windows): pasa con shp cuyo .cpg dice UTF-8 sin serlo
+    y con GeoJSON guardados en Latin-1. En ese caso los lee igual y lo anota en el log."""
+    try:
+        return gpd.read_file(path)
+    except UnicodeDecodeError:
+        pass
+    nombre = os.path.basename(path)
+    if path.lower().endswith(('.geojson', '.json')):
+        tmp = os.path.join(tempfile.gettempdir(), 'utf8_' + hashlib.md5(path.encode()).hexdigest()[:8] + '.geojson')
+        with open(path, 'rb') as f:
+            crudo = f.read()
+        with open(tmp, 'wb') as f:
+            f.write(crudo.decode('cp1252', errors='replace').encode('utf-8'))
+        g = gpd.read_file(tmp)
+    else:                                        # shp: el .dbf está en Latin-1
+        g = gpd.read_file(path, encoding='cp1252')
+    log.append(f'⚠ {nombre} tiene las tildes en Latin-1 (Windows), no en UTF-8: se leyó igual.')
+    return g
+
+
+def texto_sqlite(b):
+    """Texto de SQLite: UTF-8 y, si no lo es, Latin-1 (no corta la lectura por una tilde)."""
+    try:
+        return b.decode('utf-8')
+    except UnicodeDecodeError:
+        return b.decode('cp1252', errors='replace')
+
+
 def leer_sqlite(path, consultas):
     """Lee desde una copia local (SQLite sobre Google Drive puede fallar o bloquearse)."""
     tmp = os.path.join(tempfile.gettempdir(), 'visor_' + hashlib.md5(path.encode()).hexdigest()[:8] + '.gpkg')
     shutil.copyfile(path, tmp)
     with sqlite3.connect(f'file:{tmp}?mode=ro', uri=True) as con:
+        con.text_factory = texto_sqlite
         return {k: pd.read_sql_query(q, con) for k, q in consultas.items()}
-
-
-def nombres_distrito():
-    if not os.path.exists(PATH_DISTRITOS):
-        return {}
-    try:
-        d = leer_sqlite(PATH_DISTRITOS, {'d': 'SELECT distrito, nombre FROM distrito'})['d']
-        return {int(k): reparar(v) for k, v in zip(d['distrito'], d['nombre'])}
-    except Exception:  # noqa: BLE001  (es opcional)
-        return {}
 
 
 @st.cache_data(show_spinner='Trazando las obras sobre la red vial…')
 def procesar(path_shp, path_base, path_prov, firma):
     log = []
-    B = leer_sqlite(path_base, {
-        'obra': 'SELECT * FROM obra ORDER BY id_obra',
-        'foto': 'SELECT * FROM foto ORDER BY id_obra, id_foto',
-        'video': 'SELECT * FROM video ORDER BY id_obra, id_video',
-        'meta': 'SELECT clave, valor FROM metadatos',
-    })
+    try:
+        B = leer_sqlite(path_base, {
+            # DISTRITO: el nombre sale de la tabla DISTRITOS (columna Nombre) por la clave del distrito
+            'obra': 'SELECT o.*, d.nombre AS distrito_nombre FROM obra o '
+                    'LEFT JOIN distrito d ON d.id_distrito = o.id_distrito ORDER BY o.id_obra',
+            'doc': 'SELECT * FROM documento ORDER BY id_obra, fecha IS NULL, fecha, id_documento',
+            'meta': 'SELECT clave, valor FROM metadatos',
+        })
+    except Exception as e:  # noqa: BLE001
+        if 'no such table' in str(e) or 'no such column' in str(e):
+            raise ValueError(f'{path_base} es de la versión anterior (fotos/videos). Generá la base nueva con '
+                             'generar_base_obras a partir de DISTRITOS, OBRAS_LEANDRO y documentos.') from e
+        raise
     meta = dict(zip(B['meta']['clave'], B['meta']['valor']))
     log.append(f"Base generada {meta.get('generado', '?')}: {meta.get('errores', '?')} errores y "
                f"{meta.get('avisos', '?')} avisos en el control de calidad")
-    dist_nombre = nombres_distrito()
 
     # ---- Provincias (contornos) ----
     prov = None
     if path_prov and os.path.exists(path_prov):
-        prov = gpd.read_file(path_prov).to_crs(4326)
+        prov = leer_vector(path_prov, log).to_crs(4326)
         prov = prov.rename(columns={buscar_columna(prov, 'nombre'): 'nombre'})[['nombre', 'geometry']]
         prov['nombre'] = prov['nombre'].map(reparar)
         prov['geometry'] = prov.geometry.simplify(0.003, preserve_topology=True)
@@ -294,7 +339,7 @@ def procesar(path_shp, path_base, path_prov, firma):
     # ---- SHP: sentido A ----
     red = None
     if path_shp and os.path.exists(path_shp):
-        red = gpd.read_file(path_shp)
+        red = leer_vector(path_shp, log)
         if red.crs is None:
             log.append('⚠ El shp no trae .prj: asumo WGS84 (EPSG:4326)')
             red = red.set_crs(4326)
@@ -347,22 +392,11 @@ def procesar(path_shp, path_base, path_prov, firma):
             log.append(f'⚠ {etiqueta}: coordenada a {max(d1, d2) / 1000:.1f} km de la ruta.')
         return gpd.GeoSeries([geom], crs=info['crs']).to_crs(4326).iloc[0].simplify(0.0002), 'red'
 
-    # ---- Colores por área ----
-    areas = []
-    for a in B['obra']['area']:
-        a = txt(a).strip()
-        if a and a not in areas:
-            areas.append(a)
-    colores, extra = {}, iter(OTROS_COLORES * 5)
-    for a in areas:
-        colores[a] = COLORES_AREA.get(sin_tildes(a).upper(), None) or next(extra)
-
-    # ---- Fotos y videos por obra ----
-    fotos, videos = {}, {}
-    for _, r in B['foto'].iterrows():
-        fotos.setdefault(int(r['id_obra']), []).append(foto_urls(txt(r['enlace']), txt(r.get('drive_id'))))
-    for _, r in B['video'].iterrows():
-        videos.setdefault(int(r['id_obra']), []).append(video_urls(txt(r['enlace']), txt(r.get('drive_id'))))
+    # ---- Imágenes / videos de avance por obra (ya vienen ordenados por fecha) ----
+    docs = {}
+    for _, r in B['doc'].iterrows():
+        docs.setdefault(int(r['id_obra']), []).append(
+            doc_urls(txt(r['enlace']), txt(r.get('drive_id')), txt(r.get('fecha'))[:10] or None))
 
     # ---- Obras ----
     filas = []
@@ -376,24 +410,30 @@ def procesar(path_shp, path_base, path_prov, firma):
             continue
         geom, origen = trazar(f, etq)
         geom = solo_lineas(geom) or geom
-        d = None if vacio(f['distrito']) else int(f['distrito'])
-        area = txt(f['area']).strip()
+        estado_ley, color, claro, tipo = color_estado(f['estado'])
+        lista_docs = docs.get(i, [])
         filas.append({
-            'id': i, 'obra': txt(f['obra']), 'ruta': f['_ruta'], 'area': area,
-            'color': colores.get(area, OTROS_COLORES[0]),
+            'id': i,                                            # ID SIGO (OBRAS_LEANDRO.ID)
+            'obra': txt(f['obra']), 'ruta': f['_ruta'], 'ruta_txt': txt(f['ruta']),
+            'distrito': txt(f['distrito_nombre']),
+            'tramo': txt(f['tramo']), 'seccion': txt(f['seccion']),
             'km': None if vacio(f['km']) else float(f['km']),
-            'estado': txt(f['estado']), 'tramo': txt(f['tramo']), 'seccion': txt(f['seccion']),
-            'distrito': d, 'distrito_nombre': dist_nombre.get(d, '') if d is not None else '',
-            'id_sigo': None if vacio(f['id_sigo']) else int(f['id_sigo']),
-            'fotos_act': txt(f['fotos_actualizadas']),
-            'n_fotos': len(fotos.get(i, [])), 'n_videos': len(videos.get(i, [])),
+            'estado': txt(f['estado']), 'estado_ley': estado_ley, 'tipo': tipo, 'color': color, 'color_claro': claro,
+            'avance': None if vacio(f['avance_fisico']) else float(f['avance_fisico']),
+            'fecha_fin': txt(f['fecha_finalizacion'])[:10], 'fecha_fin_txt': txt(f['fecha_finalizacion_texto']),
+            'n_docs': len(lista_docs),
+            'ultima': next((d['fecha'] for d in reversed(lista_docs) if d['fecha']), ''),
             'trazado': origen, 'geometry': geom,
         })
     O = gpd.GeoDataFrame(filas, geometry='geometry', crs=4326)
     if O.empty:
         raise ValueError('Ninguna obra tiene coordenadas para dibujar.')
-    log.append(f'Dibujadas {len(O)} de {len(B["obra"])} obras · {sum(map(len, fotos.values()))} fotos · '
-               f'{sum(map(len, videos.values()))} videos')
+    log.append(f'Dibujadas {len(O)} de {len(B["obra"])} obras · {sum(map(len, docs.values()))} imágenes/videos')
+
+    # Leyenda: los 4 estados siempre, y "otro" sólo si aparece alguno fuera de la lista
+    estados = [[ley, c] for _, ley, c, _ in COLORES_ESTADO]
+    if (O['estado_ley'] == COLOR_OTRO_ESTADO[0]).any():
+        estados.append(list(COLOR_OTRO_ESTADO[:2]))
 
     # Recorrido de cada obra (una sola línea continua, para el tren de máquinas)
     caminos = {}
@@ -420,8 +460,8 @@ def procesar(path_shp, path_base, path_prov, firma):
 
     for linea in log:      # queda en el log de Streamlit (ver_log() en Colab)
         print('[visor]', linea, flush=True)
-    return dict(O=O, caminos=caminos, fotos=fotos, videos=videos, red=contexto, prov=prov,
-                colores=colores, meta=meta, log=log)
+    return dict(O=O, caminos=caminos, docs=docs, red=contexto, prov=prov,
+                estados=estados, meta=meta, log=log)
 
 
 # -----------------------------------------------------------------------------
@@ -455,7 +495,7 @@ PLANTILLA = r"""<!doctype html>
                  padding:6px 11px; font:600 12.5px system-ui,sans-serif; cursor:pointer; }
   .ctrl button:hover { background:rgba(255,255,255,.08); }
   .ctrl button.on { background:rgba(255,255,255,.16); border-color:rgba(255,255,255,.25); }
-  #b-maq:not(.on) { opacity:.55; text-decoration:line-through; }
+  #b-anim:not(.on) { opacity:.55; text-decoration:line-through; }
   .ctrl .sep { width:1px; background:var(--borde); margin:2px 3px; }
 
   /* Panel derecho */
@@ -481,6 +521,9 @@ PLANTILLA = r"""<!doctype html>
                    border-left:4px solid var(--c); display:flex; align-items:center; justify-content:center; font-size:22px; }
   .tarjeta .t { font-weight:650; line-height:1.25; }
   .tarjeta .m { color:var(--tenue); font-size:12px; margin-top:3px; }
+  .mini-barra { height:3px; border-radius:2px; background:rgba(255,255,255,.12); margin-top:6px; overflow:hidden; }
+  .mini-barra i { display:block; height:100%; border-radius:2px; }
+  .btn:disabled { opacity:.35; cursor:default; }
   .chip { display:inline-block; padding:1px 8px; border-radius:20px; font-size:11.5px; font-weight:700;
           background:rgba(255,255,255,.12); margin:0 4px 4px 0; }
 
@@ -489,18 +532,55 @@ PLANTILLA = r"""<!doctype html>
   table.datos { border-collapse:collapse; width:100%; font-size:12.8px; margin:6px 0 4px; }
   table.datos td { padding:4px 0; border-bottom:1px solid rgba(255,255,255,.08); vertical-align:top; }
   table.datos td:first-child { color:var(--tenue); width:112px; font-size:11.5px; letter-spacing:.04em; text-transform:uppercase; padding-top:6px; }
-  .pestanas { display:flex; gap:6px; margin:14px 0 10px; }
-  .pestanas button { flex:1; }
-  .pestanas button.on { background:rgba(255,255,255,.2); border-color:rgba(255,255,255,.35); }
-  .galeria { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
-  .galeria .cel { position:relative; aspect-ratio:4/3; border-radius:9px; overflow:hidden; cursor:zoom-in;
-                  background:#1b2433; border:1px solid var(--borde); }
-  .galeria .cel:first-child:nth-last-child(odd) { grid-column:1 / -1; aspect-ratio:16/9; }
-  .galeria img { width:100%; height:100%; object-fit:cover; display:block; transition:transform .3s; }
-  .galeria .cel:hover img { transform:scale(1.06); }
-  .galeria .play { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; }
-  .galeria .play b { width:46px; height:46px; border-radius:50%; background:rgba(0,0,0,.55); border:2px solid #fff;
-                     display:flex; align-items:center; justify-content:center; font-size:18px; padding-left:3px; }
+  .punto { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:0; }
+
+  /* Avance físico (anillo de segmentos) + finalización y longitud */
+  .resumen-obra { display:flex; align-items:center; gap:14px; margin:10px 0 6px; padding:10px 12px;
+                  border:1px solid var(--borde); border-radius:12px; background:rgba(255,255,255,.04); }
+  .anillo { flex:none; width:118px; text-align:center; }
+  .anillo .rot { font-size:11px; letter-spacing:.05em; text-transform:uppercase; color:var(--tenue); margin-bottom:2px; }
+  .anillo svg { width:118px; height:118px; display:block; }
+  .anillo .seg { transition:fill .25s ease; }
+  .anillo .pct { font:700 21px system-ui,sans-serif; fill:var(--texto); }
+  .claves { flex:1; display:flex; flex-direction:column; gap:10px; min-width:0; }
+  .claves .k { color:var(--tenue); font-size:11px; letter-spacing:.05em; text-transform:uppercase; }
+  .claves .v { font-size:17px; font-weight:700; line-height:1.2; }
+
+  /* Imágenes de avance con barra temporal */
+  .tl-tit { display:flex; align-items:baseline; justify-content:space-between; margin:16px 0 8px; }
+  .tl-tit b { font-size:13.5px; } .tl-tit span { color:var(--tenue); font-size:12px; }
+  .escena { position:relative; aspect-ratio:16/10; border-radius:11px; overflow:hidden; background:#1b2433;
+            border:1px solid var(--borde); }
+  .capa { position:absolute; inset:0; display:grid; gap:4px; opacity:0; pointer-events:none; transition:opacity .45s ease; }
+  .capa.on { opacity:1; pointer-events:auto; }
+  .capa.n2 { grid-template-columns:1fr 1fr; } .capa.n3, .capa.n4 { grid-template-columns:1fr 1fr; grid-auto-rows:1fr; }
+  .capa.n3 .cel:first-child { grid-column:1 / -1; }
+  .capa.muchas { grid-template-columns:repeat(3, 1fr); grid-auto-rows:1fr; }
+  .cel { position:relative; overflow:hidden; cursor:zoom-in; background:#1b2433; min-height:0; }
+  .cel img { width:100%; height:100%; object-fit:cover; display:block; transition:transform .3s; }
+  .cel:hover img { transform:scale(1.05); }
+  .cel .lupa { position:absolute; right:7px; bottom:7px; padding:2px 7px; border-radius:7px; font-size:12px;
+               background:rgba(0,0,0,.55); border:1px solid rgba(255,255,255,.3); opacity:0; transition:opacity .2s; }
+  .cel:hover .lupa { opacity:1; }
+  .sello { position:absolute; left:8px; top:8px; z-index:2; padding:3px 9px; border-radius:8px; font:700 12.5px system-ui,sans-serif;
+           background:rgba(5,8,13,.72); border:1px solid rgba(255,255,255,.22); pointer-events:none; }
+  .tl { margin-top:10px; }
+  .tl-fila { display:flex; align-items:center; gap:6px; }
+  .tl-fila .btn { padding:4px 9px; flex:none; }
+  .tl-pista { position:relative; flex:1; height:42px; margin:0 4px; }
+  .tl-pista input { position:absolute; left:0; right:0; top:4px; width:100%; margin:0; -webkit-appearance:none; appearance:none;
+                    background:transparent; height:18px; cursor:pointer; z-index:2; }
+  .tl-pista input::-webkit-slider-runnable-track { height:4px; border-radius:2px; background:transparent; }
+  .tl-pista input::-moz-range-track { height:4px; background:transparent; }
+  .tl-pista input::-webkit-slider-thumb { -webkit-appearance:none; width:16px; height:16px; margin-top:-6px; border-radius:50%;
+                    background:#fff; border:3px solid var(--c); box-shadow:0 0 0 4px rgba(255,255,255,.12); }
+  .tl-pista input::-moz-range-thumb { width:12px; height:12px; border-radius:50%; background:#fff; border:3px solid var(--c); }
+  .tl-riel { position:absolute; left:8px; right:8px; top:11px; height:4px; border-radius:2px; background:rgba(255,255,255,.15); }
+  .tl-hecho { position:absolute; left:0; top:0; bottom:0; border-radius:2px; background:var(--c); transition:width .3s ease; }
+  .tl-marca { position:absolute; top:-3px; width:2px; height:10px; margin-left:-1px; background:rgba(255,255,255,.45); }
+  .tl-etq { position:absolute; top:13px; transform:translateX(-50%); font-size:10.5px; color:var(--tenue); white-space:nowrap; cursor:pointer; }
+  .tl-etq.on { color:var(--texto); font-weight:700; }
+  .tl-etq.borde-i { transform:none; } .tl-etq.borde-d { transform:translateX(-100%); }
   .falla { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
            text-align:center; padding:8px; font-size:11.5px; color:var(--tenue); gap:4px; }
   .falla a { color:#9cc8ff; }
@@ -530,6 +610,94 @@ PLANTILLA = r"""<!doctype html>
   .baliza { animation:baliza 0.9s steps(2, jump-none) infinite; }
   @keyframes giro { to { transform:rotate(360deg); } }
   @keyframes baliza { 0% { opacity:1; } 100% { opacity:.15; } }
+  /* Escenas animadas por estado */
+  .escena-m, .veh { pointer-events:none; }
+  .escena-m > div, .veh > div { width:100%; height:100%; transition:opacity .35s; filter:drop-shadow(0 3px 4px rgba(0,0,0,.6)); }
+  .escena-m svg, .veh svg { width:100%; height:100%; display:block; overflow:visible; }
+  .e-cinta { width:calc(120px * var(--k, 1)); height:calc(80px * var(--k, 1)); }
+  .e-sobre { width:calc(120px * var(--k, 1)); height:calc(100px * var(--k, 1)); }
+  .e-valla { width:calc(124px * var(--k, 1)); height:calc(100px * var(--k, 1)); }
+  .v-auto { width:calc(40px * var(--k, 1)); height:calc(18.2px * var(--k, 1)); }
+  .v-camion { width:calc(58px * var(--k, 1)); height:calc(23.6px * var(--k, 1)); }
+  .escena-m svg *, .icono svg * { transform-box:view-box; }
+
+  /* Finalizada: corte de cinta (una sola vez) */
+  .cinta .tijera { animation:tij-entra 2.6s ease forwards; }
+  .cinta .hoja-a { transform-origin:60px 24px; animation:hoja-a 2.6s ease forwards; }
+  .cinta .hoja-b { transform-origin:60px 24px; animation:hoja-b 2.6s ease forwards; }
+  .cinta .c-izq { transform-origin:20px 35.8px; animation:c-izq 2.6s ease-in forwards; }
+  .cinta .c-der { transform-origin:100px 35.8px; animation:c-der 2.6s ease-in forwards; }
+  .cinta .destellos { transform-origin:60px 34px; opacity:0; animation:destellos 2.6s ease forwards; }
+  @keyframes tij-entra { 0% { transform:translateY(-28px); opacity:0; } 22% { transform:translateY(0); opacity:1; }
+                         62% { transform:translateY(0); opacity:1; } 100% { transform:translateY(-22px); opacity:0; } }
+  @keyframes hoja-a { 0%, 28% { transform:rotate(-20deg); } 44%, 100% { transform:rotate(0); } }
+  @keyframes hoja-b { 0%, 28% { transform:rotate(20deg); } 44%, 100% { transform:rotate(0); } }
+  @keyframes c-izq { 0%, 44% { transform:rotate(0); } 74% { transform:rotate(64deg); } 86% { transform:rotate(55deg); } 100% { transform:rotate(60deg); } }
+  @keyframes c-der { 0%, 44% { transform:rotate(0); } 74% { transform:rotate(-64deg); } 86% { transform:rotate(-55deg); } 100% { transform:rotate(-60deg); } }
+  @keyframes destellos { 0%, 44% { opacity:0; transform:scale(.3); } 58% { opacity:1; transform:scale(1.12); } 100% { opacity:0; transform:scale(1); } }
+
+  /* Licitación: sobre, contrato y firma (bucle de 7 s) */
+  .sobre * { animation-duration:7s; animation-iteration-count:infinite; animation-timing-function:ease-in-out; }
+  .sobre .s-todo { animation-name:s-todo; }
+  .sobre .s-solapa-ce { transform-origin:60px 50px; animation-name:s-ce; }
+  .sobre .s-solapa-ab { transform-origin:60px 50px; animation-name:s-ab; }
+  .sobre .s-doc { animation-name:s-doc; }
+  .sobre .s-firma { stroke-dasharray:1; stroke-dashoffset:1; animation-name:s-firma; animation-timing-function:linear; }
+  .sobre .s-lapicera { opacity:0; animation-name:s-lap; animation-timing-function:linear; }
+  .sobre .s-ok { transform-origin:100px 24px; opacity:0; animation-name:s-ok; }
+  @keyframes s-todo { 0% { opacity:0; } 4%, 91% { opacity:1; } 97%, 100% { opacity:0; } }
+  @keyframes s-ce { 0%, 13% { transform:scaleY(1); } 21%, 97% { transform:scaleY(0); } 100% { transform:scaleY(1); } }
+  @keyframes s-ab { 0%, 19% { transform:scaleY(0); } 27%, 97% { transform:scaleY(1); } 100% { transform:scaleY(0); } }
+  @keyframes s-doc { 0%, 27% { transform:translateY(0); } 41%, 97% { transform:translateY(-36px); } 100% { transform:translateY(0); } }
+  @keyframes s-firma { 0%, 48% { stroke-dashoffset:1; } 76%, 97% { stroke-dashoffset:0; } 100% { stroke-dashoffset:1; } }
+  @keyframes s-lap { 0%, 42% { opacity:0; transform:translate(78px, 26px); } 47% { opacity:1; transform:translate(54px, 50px); }
+                     52% { transform:translate(57px, 44px); } 56% { transform:translate(60px, 50px); } 61% { transform:translate(64px, 44px); }
+                     65% { transform:translate(68px, 50px); } 70% { transform:translate(72px, 49px); } 73% { transform:translate(75px, 47px); }
+                     76% { opacity:1; transform:translate(82px, 46px); } 82% { opacity:0; transform:translate(94px, 32px); } 100% { opacity:0; transform:translate(94px, 32px); } }
+  @keyframes s-ok { 0%, 77% { opacity:0; transform:scale(0); } 83% { opacity:1; transform:scale(1.18); } 87%, 97% { opacity:1; transform:scale(1); } 100% { opacity:0; transform:scale(0); } }
+
+  /* Neutralizada: obrero que mira a los costados y se encoge de hombros (bucle de 6 s) */
+  .valla .o-arriba, .valla .o-cabeza, .valla .o-ojos, .valla .o-cejas, .valla [class^="o-brazo"], .valla [class^="o-ante"],
+  .valla .o-globo, .valla .o-preg, .valla .o-punt { animation-duration:6s; animation-iteration-count:infinite; animation-timing-function:ease-in-out; }
+  .valla .o-arriba { animation-name:o-arriba; }
+  .valla .o-cabeza { animation-name:o-cabeza; }
+  .valla .o-ojos { animation-name:o-ojos; }
+  .valla .o-cejas { animation-name:o-cejas; }
+  .valla .o-brazo-i { transform-origin:87.5px 52px; animation-name:o-brazo-i; }
+  .valla .o-ante-i { transform-origin:83.5px 62px; animation-name:o-ante-i; }
+  .valla .o-brazo-d { transform-origin:104.5px 52px; animation-name:o-brazo-d; }
+  .valla .o-ante-d { transform-origin:108.5px 62px; animation-name:o-ante-d; }
+  .valla .o-globo { opacity:0; animation-name:o-globo; }
+  .valla .o-preg { animation-name:o-preg; }
+  .valla .o-punt { animation-name:o-punt; }
+  @keyframes o-cabeza { 0%, 4% { transform:translate(0, 0); } 10%, 19% { transform:translate(-1.8px, 0); } 26%, 35% { transform:translate(1.8px, 0); }
+                        41% { transform:translate(0, 0); } 49%, 72% { transform:translate(0, 1.8px); } 80%, 100% { transform:translate(0, 0); } }
+  @keyframes o-ojos { 0%, 4% { transform:translateX(0); } 10%, 19% { transform:translateX(-1.4px); } 26%, 35% { transform:translateX(1.4px); } 41%, 100% { transform:translateX(0); } }
+  @keyframes o-cejas { 0%, 42% { transform:translateY(0); } 49%, 72% { transform:translateY(-1.3px); } 80%, 100% { transform:translateY(0); } }
+  @keyframes o-arriba { 0%, 42% { transform:translateY(0); } 49%, 72% { transform:translateY(-2.6px); } 80%, 100% { transform:translateY(0); } }
+  @keyframes o-brazo-i { 0%, 42% { transform:rotate(0); } 50%, 72% { transform:rotate(30deg); } 80%, 100% { transform:rotate(0); } }
+  @keyframes o-ante-i { 0%, 42% { transform:rotate(0); } 50%, 72% { transform:rotate(80deg); } 80%, 100% { transform:rotate(0); } }
+  @keyframes o-brazo-d { 0%, 42% { transform:rotate(0); } 50%, 72% { transform:rotate(-30deg); } 80%, 100% { transform:rotate(0); } }
+  @keyframes o-ante-d { 0%, 42% { transform:rotate(0); } 50%, 72% { transform:rotate(-80deg); } 80%, 100% { transform:rotate(0); } }
+  @keyframes o-globo { 0%, 7% { opacity:0; } 11%, 36% { opacity:1; } 41%, 46% { opacity:0; } 51%, 74% { opacity:1; } 80%, 100% { opacity:0; } }
+  @keyframes o-preg { 0%, 40% { opacity:1; } 41%, 100% { opacity:0; } }
+  @keyframes o-punt { 0%, 45% { opacity:0; } 46%, 100% { opacity:1; } }
+
+  /* Filtros (arriba del panel) */
+  .filtros { display:flex; gap:6px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--borde); }
+  .filtros select { flex:1; min-width:0; height:28px; padding:0 24px 0 9px; border-radius:8px; cursor:pointer;
+                    background:rgba(255,255,255,.07) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%239aa8bf' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 8px center / 10px 6px;
+                    color:var(--texto); border:1px solid var(--borde); font:600 12px system-ui,sans-serif;
+                    -webkit-appearance:none; appearance:none; text-overflow:ellipsis; }
+  .filtros select:hover { background-color:rgba(255,255,255,.13); }
+  .filtros select.activo { border-color:#9cc8ff; background-color:rgba(156,200,255,.14); }
+  .filtros option { background:#111827; color:#e8edf6; }
+  .filtros .btn { height:28px; padding:0 8px; flex:none; }
+  /* Ícono del estado cuando la obra no tiene imágenes */
+  .tarjeta .mini svg { width:50px; height:50px; }
+  .sin-img { display:flex; align-items:center; gap:12px; margin-top:6px; padding:10px 12px; border-radius:11px;
+             border:1px dashed var(--borde); background:rgba(255,255,255,.03); color:var(--tenue); font-size:12.5px; }
+  .sin-img svg { width:64px; height:64px; flex:none; }
   .maplibregl-ctrl-group { background:rgba(10,16,28,.8) !important; }
   /* zoom, escala y créditos a la izquierda del panel (si no, quedan tapados) */
   .maplibregl-ctrl-bottom-right { right:calc(var(--ancho-panel) + 26px); transition:right .35s ease; }
@@ -550,7 +718,7 @@ PLANTILLA = r"""<!doctype html>
   <button data-fondo="oscuro">Oscuro</button>
   <button data-fondo="claro">Claro</button>
   <span class="sep"></span>
-  <button id="b-maq" class="on" title="Mostrar u ocultar el tren de máquinas de la obra elegida">🚜 Máquinas</button>
+  <button id="b-anim" class="on" title="Mostrar u ocultar la animación de la obra elegida (según su estado)">🎬 Animación</button>
   <button id="b-todo" title="Ver todas las obras">⤢ Todas</button>
 </div>
 
@@ -558,6 +726,11 @@ PLANTILLA = r"""<!doctype html>
 <div class="panel vidrio">
   <div class="panel-cab"><span id="volver"></span><b id="panel-tit">Obras</b>
     <button class="btn" id="b-cerrar" title="Ocultar el panel">✕</button></div>
+  <div class="filtros">
+    <select id="f-estado" title="Filtrar por estado"></select>
+    <select id="f-distrito" title="Filtrar por distrito"></select>
+    <button class="btn" id="f-limpiar" title="Quitar filtros" style="display:none">✕</button>
+  </div>
   <div class="panel-cuerpo" id="cuerpo"></div>
 </div>
 
@@ -581,7 +754,7 @@ msg('streamlit:setFrameHeight', { height: 900 });
 
 const OBRAS = D.obras.features;
 const PORID = Object.fromEntries(OBRAS.map(f => [f.properties.id, f.properties]));
-let sel = null, fondo = D.fondoInicial, maquinas = true;   // maquinas: el tren se muestra en la obra elegida
+let sel = null, fondo = D.fondoInicial, animar = true;   // animar: la escena de la obra elegida (según su estado)
 
 // ---------------------------------------------------------------- fondos
 const GLIFOS = 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf';
@@ -629,9 +802,6 @@ function hasta(k, d) {                // el recorrido desde el inicio hasta el k
   const i = indice(k, d);
   return k.c.slice(0, i + 1).concat([puntoEn(k, d)]);
 }
-const CENTROS = { type: 'FeatureCollection', features: Object.entries(CAM).filter(([, k]) => k.len).map(([id, k]) => (
-  { type: 'Feature', properties: { id: +id, ruta: PORID[id].ruta }, geometry: { type: 'Point', coordinates: puntoEn(k, k.len / 2) } })) };
-
 // ---------------------------------------------------------------- máquinas (dibujos propios, de perfil y mirando a la derecha)
 const AM = '#f5b400', AM2 = '#e08a00', OSC = '#1d2430', VID = '#a8dcff', LIN = '#0b0d10';
 const SVG = {
@@ -682,10 +852,204 @@ const SEPARACION_PX = 68;     // distancia entre máquinas en pantalla (cada má
 const CICLO_S = 28;           // segundos que tarda el tren en recorrer una obra
 const PAUSA_S = 2.5;          // pausa al llegar al final, antes de volver a empezar
 
+// ---------------------------------------------------------------- íconos por estado (obras sin imágenes)
+const ICONO = {
+  ejecucion: `<svg viewBox="0 0 64 64">
+    <ellipse cx="32" cy="59.5" rx="25" ry="2.6" fill="#000" opacity=".3"/>
+    <circle cx="32" cy="9.5" r="6.5" fill="#ff4d6d" opacity=".25"/>
+    <path d="M28.6 12.2 a3.4 3.4 0 0 1 6.8 0 z" fill="#ff3b5c"/><circle cx="31" cy="9.8" r=".9" fill="#fff" opacity=".7"/>
+    <rect x="27.5" y="12" width="9" height="2.2" rx="1.1" fill="#6e6390"/>
+    <rect x="14" y="14" width="36" height="5.5" rx="2.75" fill="#ffc21a"/><rect x="16" y="14.6" width="32" height="1.6" rx=".8" fill="#ffe082"/>
+    <rect x="17" y="19.5" width="30" height="12.5" fill="#3b3350"/>
+    <rect x="19.6" y="21.4" width="11" height="9.6" rx="1.6" fill="#5d5480"/><rect x="33.4" y="21.4" width="11" height="9.6" rx="1.6" fill="#5d5480"/>
+    <path d="M20.6 30 L27 22.4 H29.4 L23 30 Z M34.4 30 L40.8 22.4 H42.4 L36 30 Z" fill="#fff" opacity=".18"/>
+    <rect x="9.6" y="20.5" width="4.2" height="7" rx="1.6" fill="#5d5480"/><rect x="50.2" y="20.5" width="4.2" height="7" rx="1.6" fill="#5d5480"/>
+    <path d="M13.8 23 H17 M47 23 H50.2" stroke="#3b3350" stroke-width="1.4"/>
+    <path d="M12 32 H52 L55.5 47.5 H8.5 Z" fill="#f5b400"/><path d="M12 32 H52 L52.8 35.4 H11.2 Z" fill="#ffd54a"/>
+    <path d="M20 35.5 H44 L38.4 46.5 H25.6 Z" fill="#4a3f63"/><path d="M21.6 36.5 H42.4 L41.4 38.4 H22.6 Z" fill="#6e6390"/>
+    <rect x="4.6" y="38" width="9.4" height="12" rx="2.4" fill="#f5b400"/><rect x="50" y="38" width="9.4" height="12" rx="2.4" fill="#f5b400"/>
+    <rect x="5.6" y="39" width="7.4" height="2" rx="1" fill="#ffd54a"/><rect x="51" y="39" width="7.4" height="2" rx="1" fill="#ffd54a"/>
+    <g clip-path="url(#cl-paragolpe)"><rect x="7" y="47.5" width="50" height="9" fill="#f5b400"/>
+      <path d="M5 56.5 L11 47.5 H16 L10 56.5Z M17 56.5 L23 47.5 H28 L22 56.5Z M29 56.5 L35 47.5 H40 L34 56.5Z M41 56.5 L47 47.5 H52 L46 56.5Z M53 56.5 L59 47.5 H64 L58 56.5Z" fill="#2f2a3d"/></g>
+    <rect x="8" y="56" width="14" height="3" rx="1.5" fill="#2f2a3d"/><rect x="42" y="56" width="14" height="3" rx="1.5" fill="#2f2a3d"/>
+  </svg>`,
+  finalizada: `<svg viewBox="0 0 64 64">
+    <ellipse cx="32" cy="59.5" rx="27" ry="2.4" fill="#000" opacity=".3"/>
+    <rect x="7.5" y="21" width="6.5" height="35" rx="2.2" fill="#a99cc8"/><rect x="50" y="21" width="6.5" height="35" rx="2.2" fill="#a99cc8"/>
+    <rect x="8.6" y="22" width="1.8" height="33" rx=".9" fill="#fff" opacity=".35"/><rect x="51.1" y="22" width="1.8" height="33" rx=".9" fill="#fff" opacity=".35"/>
+    <rect x="4.8" y="54.6" width="12" height="4" rx="2" fill="#7d71a6"/><rect x="47.2" y="54.6" width="12" height="4" rx="2" fill="#7d71a6"/>
+    <circle cx="10.75" cy="17.4" r="5.2" fill="#e8436f"/><circle cx="53.25" cy="17.4" r="5.2" fill="#e8436f"/>
+    <circle cx="9.2" cy="15.8" r="1.6" fill="#fff" opacity=".55"/><circle cx="51.7" cy="15.8" r="1.6" fill="#fff" opacity=".55"/>
+    <path d="M14 25.5 Q21 27.5 27.5 33.5 L25.6 36.6 Q19.6 31 14 29.6 Z" fill="#e8436f"/>
+    <path d="M50 25.5 Q43 27.5 36.5 33.5 L38.4 36.6 Q44.4 31 50 29.6 Z" fill="#e8436f"/>
+    <path d="M14 25.5 Q21 27.5 27.5 33.5 L26.9 34.4 Q20.6 28.8 14 27 Z" fill="#ff7a9c"/>
+    <path d="M27 47 L39.6 17.4 Q40.4 16.2 41.4 17 L33.2 41.6 Z" fill="#f5c518"/><path d="M37 47 L24.4 17.4 Q23.6 16.2 22.6 17 L30.8 41.6 Z" fill="#e0a800"/>
+    <circle cx="25.6" cy="49.6" r="4.2" fill="none" stroke="#f5c518" stroke-width="2.6"/><circle cx="38.4" cy="49.6" r="4.2" fill="none" stroke="#e0a800" stroke-width="2.6"/>
+    <circle cx="32" cy="41.8" r="1.5" fill="#8a6d00"/>
+    <path d="M20 6 l1.2 3.4 3.4 1.2 -3.4 1.2 -1.2 3.4 -1.2 -3.4 -3.4 -1.2 3.4 -1.2z" fill="#ffd54a"/>
+    <path d="M45 40 l.9 2.5 2.5 .9 -2.5 .9 -.9 2.5 -.9 -2.5 -2.5 -.9 2.5 -.9z" fill="#ffd54a"/>
+  </svg>`,
+  licitacion: `<svg viewBox="0 0 64 64">
+    <ellipse cx="32" cy="59.5" rx="27" ry="2.4" fill="#000" opacity=".3"/>
+    <path d="M14 30 L6 23.5 Q5.4 22.4 6.6 22 L17.5 21 L24 30 Z" fill="#e0823a"/>
+    <path d="M50 30 L58 23.5 Q58.6 22.4 57.4 22 L46.5 21 L40 30 Z" fill="#e0823a"/>
+    <path d="M14 30 H50 L46.5 21 H17.5 Z" fill="#b8652a"/>
+    <rect x="21.5" y="7.5" width="21" height="27" rx="2" fill="#eef2ff"/><path d="M36.5 7.5 H40.5 Q42.5 7.5 42.5 9.5 V13.5 Z" fill="#c7d2fe"/>
+    <rect x="25" y="13" width="10" height="1.8" rx=".9" fill="#94a3b8"/><rect x="25" y="17.5" width="14" height="1.6" rx=".8" fill="#cbd5e1"/>
+    <rect x="25" y="21.4" width="14" height="1.6" rx=".8" fill="#cbd5e1"/><rect x="25" y="25.3" width="11" height="1.6" rx=".8" fill="#cbd5e1"/>
+    <rect x="13.5" y="30" width="37" height="27" rx="2.6" fill="#f59e57"/><rect x="13.5" y="30" width="37" height="3.2" fill="#ffb878"/>
+    <path d="M44 30 H50.5 V54.4 Q50.5 57 48 57 H44 Z" fill="#e0823a" opacity=".55"/>
+    <circle cx="32" cy="44" r="8.2" fill="#ffcf4a"/><circle cx="32" cy="44" r="6.4" fill="#f5b400"/>
+    <path d="M34.6 40.6 Q33.8 39.4 32 39.4 Q29.4 39.4 29.4 41.4 Q29.4 43.2 32 43.6 Q34.8 44 34.8 46.2 Q34.8 48.4 32 48.4 Q29.8 48.4 29 47 M32 37.8 V50" stroke="#fff7d6" stroke-width="1.7" fill="none" stroke-linecap="round"/>
+    <path d="M3.6 57 Q3.6 45.2 15 45.2 Q26.4 45.2 26.4 57 Z" fill="#fbbf24"/><path d="M13.4 45.4 Q15 44.6 16.6 45.4 V56 H13.4 Z" fill="#fde68a"/>
+    <path d="M6.4 52 Q7 48 10.4 46.6" stroke="#fff" stroke-width="1.4" fill="none" opacity=".55" stroke-linecap="round"/>
+    <rect x="1.6" y="55.6" width="27" height="3.6" rx="1.8" fill="#f59e0b"/>
+  </svg>`,
+  neutralizada: `<svg viewBox="0 0 64 64">
+    <ellipse cx="32" cy="59.5" rx="26" ry="2.4" fill="#000" opacity=".3"/>
+    <rect x="15" y="36" width="4.2" height="20" fill="#a1a8b3"/><rect x="44.8" y="36" width="4.2" height="20" fill="#a1a8b3"/>
+    <rect x="15" y="36" width="1.4" height="20" fill="#fff" opacity=".3"/><rect x="44.8" y="36" width="1.4" height="20" fill="#fff" opacity=".3"/>
+    <rect x="10.6" y="54.6" width="13" height="3.6" rx="1.8" fill="#6b7280"/><rect x="40.4" y="54.6" width="13" height="3.6" rx="1.8" fill="#6b7280"/>
+    <g clip-path="url(#cl-tabla)"><rect x="5" y="22" width="54" height="15" fill="#f5b400"/>
+      <path d="M3 37 L11 22 H17 L9 37Z M17 37 L25 22 H31 L23 37Z M31 37 L39 22 H45 L37 37Z M45 37 L53 22 H59 L51 37Z M59 37 L67 22 H73 L65 37Z" fill="#2f2a3d"/>
+      <rect x="5" y="22" width="54" height="2.6" fill="#fff" opacity=".25"/></g>
+    <circle cx="11" cy="18.6" r="3.2" fill="#ff9f1a"/><circle cx="53" cy="18.6" r="3.2" fill="#ff9f1a"/>
+    <circle cx="10.2" cy="17.8" r="1" fill="#fff" opacity=".7"/><circle cx="52.2" cy="17.8" r="1" fill="#fff" opacity=".7"/>
+    <rect x="9.8" y="21" width="2.4" height="1.6" fill="#6b7280"/><rect x="51.8" y="21" width="2.4" height="1.6" fill="#6b7280"/>
+  </svg>`,
+};
+ICONO.otro = ICONO.neutralizada;
+
+// Definiciones compartidas (recortes), una sola vez en la página
+const DEFS_SVG = `<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <clipPath id="cl-paragolpe"><rect x="7" y="47.5" width="50" height="9" rx="2"/></clipPath>
+  <clipPath id="cl-tabla"><rect x="5" y="22" width="54" height="15" rx="3"/></clipPath>
+  <clipPath id="cl-valla1"><rect x="6" y="44" width="70" height="14" rx="3"/></clipPath>
+  <clipPath id="cl-valla2"><rect x="6" y="66" width="70" height="10" rx="3"/></clipPath>
+</defs></svg>`;
+
+// ---------------------------------------------------------------- escenas animadas (obra elegida, según estado)
+const ESCENA = {
+  // FINALIZADA: corte de cinta (una vez); después pasa el tránsito
+  cinta: `<svg viewBox="0 0 120 80" class="cinta">
+    <ellipse cx="60" cy="77" rx="54" ry="3" fill="#000" opacity=".35"/>
+    <rect x="13" y="28" width="7" height="46" rx="2" fill="#a99cc8"/><rect x="100" y="28" width="7" height="46" rx="2" fill="#a99cc8"/>
+    <rect x="14.4" y="29" width="2" height="44" fill="#fff" opacity=".35"/><rect x="101.4" y="29" width="2" height="44" fill="#fff" opacity=".35"/>
+    <rect x="9" y="72" width="15" height="5" rx="2.5" fill="#7d71a6"/><rect x="96" y="72" width="15" height="5" rx="2.5" fill="#7d71a6"/>
+    <circle cx="16.5" cy="24" r="6" fill="#e8436f"/><circle cx="103.5" cy="24" r="6" fill="#e8436f"/>
+    <circle cx="14.6" cy="22.2" r="1.8" fill="#fff" opacity=".6"/><circle cx="101.6" cy="22.2" r="1.8" fill="#fff" opacity=".6"/>
+    <g class="c-izq"><path d="M20 33 Q40 38.5 60.5 37.5 L60.5 42.5 Q40 43.5 20 38.5 Z" fill="#e11d48"/>
+      <path d="M20 33 Q40 38.5 60.5 37.5 L60.5 38.8 Q40 39.8 20 34.4 Z" fill="#fb7185"/></g>
+    <g class="c-der"><path d="M100 33 Q80 38.5 59.5 37.5 L59.5 42.5 Q80 43.5 100 38.5 Z" fill="#e11d48"/>
+      <path d="M100 33 Q80 38.5 59.5 37.5 L59.5 38.8 Q80 39.8 100 34.4 Z" fill="#fb7185"/></g>
+    <g class="tijera">
+      <g class="hoja-a"><path d="M58.4 24 L60 46 L61.9 24 Q60.2 21.4 58.4 24Z" fill="#f5c518" stroke="#a37a00" stroke-width=".6"/>
+        <path d="M59 22.6 L55.6 16.8" stroke="#f5c518" stroke-width="2.4"/><circle cx="54" cy="13.4" r="4" fill="none" stroke="#f5c518" stroke-width="2.6"/></g>
+      <g class="hoja-b"><path d="M61.6 24 L60 46 L58.1 24 Q59.8 21.4 61.6 24Z" fill="#e0a800" stroke="#a37a00" stroke-width=".6"/>
+        <path d="M61 22.6 L64.4 16.8" stroke="#e0a800" stroke-width="2.4"/><circle cx="66" cy="13.4" r="4" fill="none" stroke="#e0a800" stroke-width="2.6"/></g>
+      <circle cx="60" cy="24" r="1.6" fill="#7a5c00"/>
+    </g>
+    <g class="destellos" fill="#ffd54a">
+      <path d="M40 18 l1.5 4 4 1.5 -4 1.5 -1.5 4 -1.5 -4 -4 -1.5 4 -1.5z"/><path d="M82 12 l1.2 3.2 3.2 1.2 -3.2 1.2 -1.2 3.2 -1.2 -3.2 -3.2 -1.2 3.2 -1.2z"/>
+      <path d="M74 50 l1 2.6 2.6 1 -2.6 1 -1 2.6 -1 -2.6 -2.6 -1 2.6 -1z"/><path d="M46 52 l.9 2.3 2.3 .9 -2.3 .9 -.9 2.3 -.9 -2.3 -2.3 -.9 2.3 -.9z"/>
+      <rect x="51" y="8" width="3" height="3" rx=".6" fill="#22c55e" transform="rotate(20 52 9)"/><rect x="70" y="26" width="3" height="3" rx=".6" fill="#38bdf8" transform="rotate(-25 71 27)"/>
+      <rect x="32" y="30" width="3" height="3" rx=".6" fill="#e8436f" transform="rotate(35 33 31)"/>
+    </g>
+  </svg>`,
+  // LICITACIÓN: sobre que se abre, sale el contrato y una lapicera lo firma (en bucle)
+  sobre: `<svg viewBox="0 0 120 100" class="sobre"><g class="s-todo">
+    <ellipse cx="60" cy="96.5" rx="44" ry="3" fill="#000" opacity=".35"/>
+    <rect x="18" y="50" width="84" height="44" rx="4" fill="#a8672f"/>
+    <path class="s-solapa-ab" d="M18 50 L60 20 L102 50 Z" fill="#d9965a"/>
+    <g class="s-doc">
+      <rect x="30" y="52" width="60" height="41" rx="2" fill="#f8fafc"/>
+      <rect x="36" y="57" width="26" height="3" rx="1.5" fill="#334155"/>
+      <rect x="36" y="64" width="48" height="1.8" rx=".9" fill="#cbd5e1"/><rect x="36" y="69" width="44" height="1.8" rx=".9" fill="#cbd5e1"/>
+      <rect x="36" y="74" width="46" height="1.8" rx=".9" fill="#cbd5e1"/><rect x="36" y="79" width="30" height="1.8" rx=".9" fill="#cbd5e1"/>
+      <path d="M52 88.5 H86" stroke="#94a3b8" stroke-width=".9"/>
+      <text x="36" y="88.6" font-size="5" fill="#64748b" font-family="system-ui,sans-serif">Firma</text>
+      <path class="s-firma" pathLength="1" d="M54 86 c3 -7 5 5 8 -1 s3 -6 6 0 s4 4 7 -2 s3 1 7 -1" fill="none" stroke="#1d4ed8" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M18 54 L60 76 L102 54 V90 a4 4 0 0 1 -4 4 H22 a4 4 0 0 1 -4 -4 Z" fill="#e3a66b"/>
+    <path d="M19 92.5 L52 69.5 M101 92.5 L68 69.5" stroke="#c88a50" stroke-width="1.2"/>
+    <g class="s-solapa-ce"><path d="M18 50 L60 78 L102 50 Z" fill="#d48f52"/><path d="M18 50 L60 78 L102 50 L99 50 L60 75.5 L21 50 Z" fill="#c07b40"/>
+      <circle cx="60" cy="70" r="5.6" fill="#dc2626"/><circle cx="60" cy="70" r="3.1" fill="#b91c1c"/></g>
+    <g class="s-lapicera"><g transform="rotate(35)">
+      <path d="M0 0 L-2.3 -6.5 H2.3 Z" fill="#1e293b"/><rect x="-2.7" y="-31" width="5.4" height="25" rx="1.8" fill="#2563eb"/>
+      <rect x="-2.7" y="-31" width="5.4" height="5.5" rx="1.8" fill="#f5b400"/><rect x="1" y="-27" width="1.3" height="13" rx=".6" fill="#cbd5e1"/></g></g>
+    <g class="s-ok"><circle cx="100" cy="24" r="8.5" fill="#22c55e"/><path d="M95.8 24.2 L99 27.4 L104.6 20.8" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+  </g></svg>`,
+  // NEUTRALIZADA: valla y obrero que mira a los costados y se encoge de hombros (en bucle)
+  valla: `<svg viewBox="0 0 124 100" class="valla">
+    <ellipse cx="62" cy="96.5" rx="56" ry="3" fill="#000" opacity=".35"/>
+    <rect x="15" y="50" width="5" height="44" fill="#a1a8b3"/><rect x="62" y="50" width="5" height="44" fill="#a1a8b3"/>
+    <rect x="9.5" y="92" width="16" height="4" rx="2" fill="#6b7280"/><rect x="56.5" y="92" width="16" height="4" rx="2" fill="#6b7280"/>
+    <g clip-path="url(#cl-valla1)"><rect x="6" y="44" width="70" height="14" fill="#f5b400"/>
+      <path d="M2 58 L10 44 H17 L9 58Z M18 58 L26 44 H33 L25 58Z M34 58 L42 44 H49 L41 58Z M50 58 L58 44 H65 L57 58Z M66 58 L74 44 H81 L73 58Z" fill="#2f2a3d"/>
+      <rect x="6" y="44" width="70" height="2.4" fill="#fff" opacity=".25"/></g>
+    <g clip-path="url(#cl-valla2)"><rect x="6" y="66" width="70" height="10" fill="#f5b400"/>
+      <path d="M0 76 L6 66 H13 L7 76Z M16 76 L22 66 H29 L23 76Z M32 76 L38 66 H45 L39 76Z M48 76 L54 66 H61 L55 76Z M64 76 L70 66 H77 L71 76Z" fill="#2f2a3d"/></g>
+    <circle class="baliza" cx="13" cy="40" r="3.4" fill="#ff9f1a"/><circle class="baliza" cx="69" cy="40" r="3.4" fill="#ff9f1a"/>
+    <rect x="11.8" y="43" width="2.4" height="1.6" fill="#6b7280"/><rect x="67.8" y="43" width="2.4" height="1.6" fill="#6b7280"/>
+    <rect x="89" y="72" width="6" height="19" rx="2" fill="#1e3a5f"/><rect x="97" y="72" width="6" height="19" rx="2" fill="#1e3a5f"/>
+    <rect x="87.6" y="89.4" width="8.4" height="5" rx="2" fill="#4a3426"/><rect x="96" y="89.4" width="8.4" height="5" rx="2" fill="#4a3426"/>
+    <g class="o-arriba">
+      <rect x="86" y="49" width="20" height="25" rx="4" fill="#64748b"/>
+      <path d="M86 53 Q86 49 90 49 H93.6 V74 H86 Z M98.4 49 H102 Q106 49 106 53 V74 H98.4 Z" fill="#f97316"/>
+      <rect x="86" y="61" width="7.6" height="2.2" fill="#fde047"/><rect x="98.4" y="61" width="7.6" height="2.2" fill="#fde047"/>
+      <rect x="86" y="66.5" width="7.6" height="2.2" fill="#fde047"/><rect x="98.4" y="66.5" width="7.6" height="2.2" fill="#fde047"/>
+      <g class="o-brazo-i"><path d="M87.5 52 L83.5 62" stroke="#f97316" stroke-width="5.2" stroke-linecap="round"/>
+        <g class="o-ante-i"><path d="M83.5 62 L82 70.5" stroke="#64748b" stroke-width="4.4" stroke-linecap="round"/><circle cx="81.8" cy="72" r="2.7" fill="#f1c27d"/></g></g>
+      <g class="o-brazo-d"><path d="M104.5 52 L108.5 62" stroke="#f97316" stroke-width="5.2" stroke-linecap="round"/>
+        <g class="o-ante-d"><path d="M108.5 62 L110 70.5" stroke="#64748b" stroke-width="4.4" stroke-linecap="round"/><circle cx="110.2" cy="72" r="2.7" fill="#f1c27d"/></g></g>
+      <g class="o-cabeza">
+        <rect x="94" y="45" width="4" height="5" fill="#e0a96d"/>
+        <circle cx="96" cy="39" r="7" fill="#f1c27d"/>
+        <g class="o-ojos"><circle cx="93.5" cy="39.4" r="1.05" fill="#1f2937"/><circle cx="98.5" cy="39.4" r="1.05" fill="#1f2937"/></g>
+        <g class="o-cejas"><path d="M92.2 36.6 h2.6 M97.2 36.6 h2.6" stroke="#5b4636" stroke-width=".95" stroke-linecap="round"/></g>
+        <path d="M94.2 43.2 h3.6" stroke="#7c4a2d" stroke-width=".95" stroke-linecap="round"/>
+        <path d="M88.4 35.6 Q88.4 27 96 27 Q103.6 27 103.6 35.6 Z" fill="#facc15"/>
+        <rect x="86.4" y="34.6" width="19.2" height="2.6" rx="1.3" fill="#eab308"/><rect x="95.1" y="27.6" width="1.8" height="7" fill="#fde047"/>
+      </g>
+    </g>
+    <g class="o-globo"><path d="M104 5 h15 a3 3 0 0 1 3 3 v10 a3 3 0 0 1 -3 3 h-8 l-4.5 4.5 v-4.5 h-2.5 a3 3 0 0 1 -3 -3 v-10 a3 3 0 0 1 3 -3z" fill="#f8fafc"/>
+      <text class="o-preg" x="111.5" y="17.5" text-anchor="middle" font-size="11" font-weight="800" fill="#334155" font-family="system-ui,sans-serif">?</text>
+      <text class="o-punt" x="111.5" y="15.5" text-anchor="middle" font-size="11" font-weight="800" fill="#334155" font-family="system-ui,sans-serif">…</text></g>
+  </svg>`,
+};
+
+// Vehículos de perfil mirando a la derecha (para el tránsito de las obras finalizadas)
+const RUEDA = (x, y, r) => `<g class="rueda"><circle cx="${x}" cy="${y}" r="${r}" fill="#111"/><circle cx="${x}" cy="${y}" r="${r * .42}" fill="#9ca3af"/><path d="M${x} ${y - r}v${2 * r}" stroke="#4b5563" stroke-width=".7"/></g>`;
+const VEH = {
+  auto: c => `<svg viewBox="0 0 44 20">
+    <path d="M2 14 Q2 9.5 6.5 9 L13 8.5 L18.5 3.6 Q19.6 2.8 21.5 2.8 H30 Q32 2.8 33.5 4.6 L37 8.6 L40.5 9.2 Q43 9.8 43 13 V15.2 H2 Z" fill="${c}" stroke="#0b0d10" stroke-width=".8"/>
+    <path d="M15.5 8.6 L19.8 4.6 H25 V8.6 Z M27 8.6 V4.6 H30.6 Q31.6 4.6 32.4 5.6 L34.6 8.6 Z" fill="#a8dcff" stroke="#0b0d10" stroke-width=".5"/>
+    <rect x="40.4" y="10.6" width="2.5" height="1.8" rx=".6" fill="#fde68a"/><rect x="2" y="10.6" width="1.6" height="1.8" fill="#ef4444"/>
+    ${RUEDA(11, 15.4, 3.6)}${RUEDA(34, 15.4, 3.6)}</svg>`,
+  camion: c => `<svg viewBox="0 0 64 26">
+    <rect x="1.5" y="2" width="41" height="17" rx="1.5" fill="#f1f5f9" stroke="#0b0d10" stroke-width=".8"/><rect x="1.5" y="12" width="41" height="2.4" fill="${c}"/>
+    <rect x="2" y="19" width="59" height="2.4" fill="#374151"/>
+    <path d="M44 19 V7.5 Q44 6 45.5 6 H54 Q55.5 6 56.4 7.2 L60.6 12.6 Q61.5 13.6 61.5 15 V19 Z" fill="${c}" stroke="#0b0d10" stroke-width=".8"/>
+    <path d="M53.6 8 L57.8 12.8 H50.5 V8 Z" fill="#a8dcff" stroke="#0b0d10" stroke-width=".5"/><rect x="59.8" y="15.2" width="1.8" height="1.8" fill="#fde68a"/>
+    ${RUEDA(9, 21.8, 3.4)}${RUEDA(16.4, 21.8, 3.4)}${RUEDA(37, 21.8, 3.4)}${RUEDA(54.5, 21.8, 3.4)}</svg>`,
+};
+// Tránsito: autos y camiones, todos del inicio al fin del tramo y a la misma velocidad (no se pisan).
+// periodo: segundos que tarda cada uno en recorrer la obra; fase: demora de entrada (en pasadas)
+const TRAFICO = [
+  { tipo: 'auto', color: '#ef4444', periodo: 20, fase: 0 },
+  { tipo: 'camion', color: '#2563eb', periodo: 20, fase: 1 / 6 },
+  { tipo: 'auto', color: '#e5e7eb', periodo: 20, fase: 2 / 6 },
+  { tipo: 'auto', color: '#3b82f6', periodo: 20, fase: 3 / 6 },
+  { tipo: 'camion', color: '#16a34a', periodo: 20, fase: 4 / 6 },
+  { tipo: 'auto', color: '#a855f7', periodo: 20, fase: 5 / 6 },
+];
+const CORTE_S = 2.6;          // duración del corte de cinta, antes de que empiece el tránsito
+document.body.insertAdjacentHTML('afterbegin', DEFS_SVG);
+
 // ---------------------------------------------------------------- mapa
 let map;
 try {
-  map = new maplibregl.Map({ container: 'map', style: ESTILOS[fondo], bounds: D.limites,
+  map = new maplibregl.Map({ container: 'map', style: ESTILOS[fondo], bounds: D.vistaInicial || D.limites,
     fitBoundsOptions: { padding: pad() }, maxPitch: 0, dragRotate: false, touchPitch: false,
     pitchWithRotate: false, attributionControl: false });
 } catch (e) {
@@ -730,7 +1094,7 @@ function capas() {
   map.addLayer({ id: 'o-base', type: 'line', source: 'obras', layout: ronda,
     paint: { 'line-color': ['get', 'color'], 'line-width': 5, 'line-opacity': 0.55 } });
   map.addLayer({ id: 'o-flujo', type: 'line', source: 'obras', layout: { 'line-cap': 'butt', 'line-join': 'round' },
-    paint: { 'line-color': '#ffffff', 'line-width': 2.6, 'line-opacity': 0.9, 'line-dasharray': SECUENCIA[0] } });
+    paint: { 'line-color': ['get', 'color_claro'], 'line-width': 2.6, 'line-opacity': 0.9, 'line-dasharray': SECUENCIA[0] } });
   // Tramo ya "pavimentado" por el tren: asfalto con el color de la obra y línea central
   map.addLayer({ id: 'av-borde', type: 'line', source: 'avance', layout: ronda,
     paint: { 'line-color': ['get', 'color'], 'line-width': 9 } });
@@ -740,36 +1104,12 @@ function capas() {
     paint: { 'line-color': '#fde68a', 'line-width': 1.2, 'line-dasharray': [3, 3] } });
   map.addLayer({ id: 'o-ext', type: 'circle', source: 'extremos',
     paint: { 'circle-radius': 5.5, 'circle-color': ['get', 'color'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
-  // Escudo de Ruta Nacional en el punto medio de cada obra (un punto por obra: con 'line-center'
-  // MapLibre pone uno por cada mosaico que cruza la línea y salen repetidos)
-  map.addSource('centros', { type: 'geojson', data: CENTROS });
-  for (let n = 1; n <= 5; n++) if (!map.hasImage('escudo-' + n)) map.addImage('escudo-' + n, escudo(n), { pixelRatio: 2 });
-  map.addLayer({ id: 'o-lbl', type: 'symbol', source: 'centros',
-    layout: { 'icon-image': ['concat', 'escudo-', ['to-string', ['min', 5, ['length', ['get', 'ruta']]]]],
-      'icon-anchor': 'bottom', 'icon-offset': [0, -14], 'icon-rotation-alignment': 'viewport',
-      'text-field': ['get', 'ruta'], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-anchor': 'center',
-      'text-offset': [0, -2.9], 'text-rotation-alignment': 'viewport', 'icon-allow-overlap': true, 'text-allow-overlap': true },
-    paint: { 'text-color': '#111' } });
   // Capa invisible y ancha para que sea fácil pasar el mouse y hacer clic
   map.addLayer({ id: 'o-hit', type: 'line', source: 'obras', layout: ronda,
     paint: { 'line-color': '#000', 'line-width': 22, 'line-opacity': 0.001 } });
   resaltar();
+  filtroMapa();
   map.getSource('avance').setData(ultimoTrazo);      // al cambiar el fondo se conserva el tramo pavimentado
-}
-
-// Señal "Ruta Nacional": blanca, borde negro, pentágono invertido
-function escudo(n) {
-  const r = 2, w = Math.round((10 + 6.6 * n) * r), h = 27 * r, pico = h / 3;
-  const c = document.createElement('canvas'); c.width = w; c.height = h;
-  const g = c.getContext('2d');
-  function forma(i) {
-    const rd = Math.max(1, 3 * r - i), hombro = h - pico - i * 0.4, punta = h - i * 1.8;
-    g.beginPath(); g.moveTo(i + rd, i); g.lineTo(w - i - rd, i); g.quadraticCurveTo(w - i, i, w - i, i + rd);
-    g.lineTo(w - i, hombro); g.lineTo(w / 2, punta); g.lineTo(i, hombro); g.lineTo(i, i + rd);
-    g.quadraticCurveTo(i, i, i + rd, i); g.closePath();
-  }
-  forma(0); g.fillStyle = '#111'; g.fill(); forma(1.6 * r); g.fillStyle = '#fff'; g.fill();
-  return { width: w, height: h, data: new Uint8Array(g.getImageData(0, 0, w, h).data.buffer) };
 }
 
 function resaltar() {
@@ -802,33 +1142,98 @@ document.querySelectorAll('[data-fondo]').forEach(b => {
 });
 vigilar();
 
-// ---------------------------------------------------------------- tren de obra (requestAnimationFrame)
-const TRENES = {};
-function crearTrenes() {
-  for (const id of Object.keys(CAM)) {
-    TRENES[id] = TREN.map(tipo => {
-      const el = document.createElement('div'); el.className = 'maq';
-      el.innerHTML = `<div>${SVG[tipo]}</div>`;
-      el.firstChild.style.opacity = 0;          // ocultas hasta que se elija la obra
-      const mk = new maplibregl.Marker({ element: el, anchor: 'center' }).setLngLat(CAM[id].c[0]).addTo(map);
-      return { el, inner: el.firstChild, mk };
-    });
-  }
-}
-crearTrenes();
+// ---------------------------------------------------------------- animación de la obra elegida, según su estado
+//   ejecución    → tren de 3 máquinas que va dejando el tramo pavimentado
+//   finalizada   → corte de cinta al inicio, tramo asfaltado y tránsito de autos y camiones
+//   licitación   → sobre que se abre, sale el contrato y una lapicera lo firma (centrado en el tramo)
+//   neutralizada → valla y obrero que mira a los costados y se encoge de hombros (centrado en el tramo)
+let ESC = null;                  // { id, tipo, t0, partes: [marcadores], vehiculos: [marcadores] }
 let t0 = performance.now(), ultimoAvance = 0, paso = -1;
-let tSel = 0, encendido = false;
 const VACIO_FC = { type: 'FeatureCollection', features: [] };
 let ultimoTrazo = VACIO_FC;
 const tiempo = () => (performance.now() - t0) / 1000;
-function apagarTrenes() {        // oculta las máquinas y el tramo pavimentado (el flujo sigue)
-  for (const ms of Object.values(TRENES)) ms.forEach(m => { m.inner.style.opacity = 0; });
-  ultimoTrazo = VACIO_FC;
-  const s = map.getSource('avance'); if (s) s.setData(VACIO_FC);
-  encendido = false;
+
+function marcador(html, clase, anchor, offset) {
+  const el = document.createElement('div'); el.className = clase;
+  el.innerHTML = `<div>${html}</div>`;
+  const mk = new maplibregl.Marker({ element: el, anchor: anchor || 'center', offset: offset || [0, 0] });
+  return { el, inner: el.firstChild, mk };
+}
+function pavimento(features) {
+  ultimoTrazo = { type: 'FeatureCollection', features };
+  const s = map.getSource('avance'); if (s) s.setData(ultimoTrazo);
+}
+function quitarEscena() {
+  if (ESC) [...ESC.partes, ...ESC.vehiculos].forEach(m => m.mk.remove());
+  ESC = null;
+  pavimento([]);
+}
+function crearEscena(id) {
+  quitarEscena();
+  const p = PORID[id], cam = CAM[id];
+  ESC = { id, tipo: p.tipo, t0: tiempo(), partes: [], vehiculos: [] };
+  if (!cam || !cam.len) return;
+  const medio = puntoEn(cam, cam.len / 2);
+  if (p.tipo === 'ejecucion') {
+    ESC.partes = TREN.map(t => marcador(SVG[t], 'maq'));
+    ESC.partes.forEach(m => { m.inner.style.opacity = 0; m.mk.setLngLat(cam.c[0]).addTo(map); });
+  } else if (p.tipo === 'finalizada') {
+    const c = marcador(ESCENA.cinta, 'escena-m e-cinta', 'bottom', [0, 6]);
+    c.mk.setLngLat(cam.c[0]).addTo(map);
+    ESC.partes = [c];
+    ESC.vehiculos = TRAFICO.map(v => Object.assign(marcador(VEH[v.tipo](v.color), 'veh v-' + v.tipo), v));
+    ESC.vehiculos.forEach(m => { m.inner.style.opacity = 0; m.mk.setLngLat(cam.c[0]).addTo(map); });
+    pavimento([{ type: 'Feature', properties: { id, color: p.color }, geometry: { type: 'LineString', coordinates: cam.c } }]);
+  } else if (p.tipo === 'licitacion' || p.tipo === 'neutralizada') {
+    const e = p.tipo === 'licitacion' ? marcador(ESCENA.sobre, 'escena-m e-sobre', 'center')
+                                      : marcador(ESCENA.valla, 'escena-m e-valla', 'center');
+    e.mk.setLngLat(medio).addTo(map);
+    ESC.partes = [e];
+  }
 }
 
 function mPorPx(lat) { return 40075016.686 * Math.cos(lat * rad) / (512 * 2 ** map.getZoom()); }
+function orientar(m, cam, d, sentido, e, carrilPx) {   // gira el dibujo según el tramo (siempre "de pie")
+  const a = map.project(puntoEn(cam, d - e * sentido)), b = map.project(puntoEn(cam, d + e * sentido));
+  let ang = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI, voltear = 1;
+  if (ang > 90 || ang < -90) { voltear = -1; ang = ang > 0 ? ang - 180 : ang + 180; }
+  m.inner.style.transform = `rotate(${ang.toFixed(1)}deg)` + (carrilPx ? ` translateY(${(carrilPx * voltear).toFixed(1)}px)` : '') +
+                            ` scaleX(${voltear})`;
+  m.mk.setLngLat(puntoEn(cam, d));
+}
+
+function moverTren(t, k) {
+  const cam = CAM[ESC.id], id = String(ESC.id);
+  const ciclo = ((t - ESC.t0) % (CICLO_S + PAUSA_S));          // el tren arranca desde el inicio al elegirla
+  const f = Math.min(1, ciclo / CICLO_S);
+  const medio = puntoEn(cam, cam.len / 2);
+  const sepKm = SEPARACION_PX * k * mPorPx(medio[1]) / 1000;
+  const completo = sepKm * 2.4 < cam.len * 0.8;               // si la obra se ve muy chica, sólo el rodillo
+  const largo = completo ? cam.len + sepKm * 2 : cam.len;      // el tren entra y sale entero
+  const dRod = f * largo - (completo ? sepKm * 2 : 0);
+  const atenuar = ciclo > CICLO_S ? 0 : 1;                     // en la pausa final, se desvanecen
+  ESC.partes.forEach((m, j) => {
+    const d = dRod + (2 - j) * sepKm;                          // j=0 fresadora (adelante) … j=2 rodillo
+    const dentro = d >= 0 && d <= cam.len && (completo || j === 2);
+    m.inner.style.opacity = dentro ? atenuar : 0;
+    if (dentro) orientar(m, cam, d, 1, Math.max(cam.len * 0.002, sepKm * 0.15), 0);
+  });
+  return dRod > 0 ? [{ type: 'Feature', properties: { id: +id, color: PORID[id].color },
+    geometry: { type: 'LineString', coordinates: hasta(cam, Math.min(dRod, cam.len)) } }] : [];
+}
+
+function moverTrafico(t, k) {
+  const cam = CAM[ESC.id], tt = t - ESC.t0 - CORTE_S;          // el tránsito arranca después del corte de cinta
+  const e = Math.max(cam.len * 0.002, 12 * k * mPorPx(cam.c[0][1]) / 1000);
+  ESC.vehiculos.forEach(v => {
+    let f = tt / v.periodo - v.fase;
+    if (tt < 0 || f < 0) { v.inner.style.opacity = 0; return; }
+    f %= 1;
+    const d = f * cam.len;
+    v.inner.style.opacity = Math.min(1, Math.min(f, 1 - f) / 0.04);   // aparecen y desaparecen en los extremos
+    orientar(v, cam, d, 1, e, 0);                             // sobre el eje del tramo
+  });
+}
 
 function cuadro(ahora) {
   requestAnimationFrame(cuadro);
@@ -837,52 +1242,27 @@ function cuadro(ahora) {
   // 1) flujo luminoso sobre el vector de todas las obras (siempre)
   const p = Math.floor(t * 18) % SECUENCIA.length;
   if (p !== paso) { paso = p; map.setPaintProperty('o-flujo', 'line-dasharray', SECUENCIA[p]); }
-  // 2) tren de máquinas y tramo pavimentado: sólo en la obra elegida y con "Máquinas" prendido
-  if (sel == null || !CAM[sel] || !maquinas) { if (encendido) apagarTrenes(); return; }
-  encendido = true;
+  // 2) escena de la obra elegida (sólo con "Animación" prendido)
+  if (sel == null || !CAM[sel] || !animar) { if (ESC) quitarEscena(); return; }
+  if (!ESC || ESC.id !== sel) {                     // arranca cuando la cámara terminó de llegar a la obra
+    if (map.isMoving()) return;
+    crearEscena(sel);
+  }
+  if (!CAM[sel].len) return;
   const k = Math.max(0.55, Math.min(1.15, 0.55 + (map.getZoom() - 4) * 0.11));
-  const avance = [];
-  for (const [id, cam] of [[String(sel), CAM[sel]]]) {      // sólo la obra elegida
-    if (!cam.len) continue;
-    const props = PORID[id];
-    const ciclo = ((t - tSel) % (CICLO_S + PAUSA_S));          // el tren arranca desde el inicio al elegirla
-    const f = Math.min(1, ciclo / CICLO_S);
-    const medio = puntoEn(cam, cam.len / 2);
-    const sepKm = SEPARACION_PX * k * mPorPx(medio[1]) / 1000;
-    const completo = sepKm * 2.4 < cam.len * 0.8;           // si la obra se ve muy chica, sólo el rodillo
-    const largo = completo ? cam.len + sepKm * 2 : cam.len;  // el tren entra y sale entero
-    const dRod = f * largo - (completo ? sepKm * 2 : 0);
-    const atenuar = ciclo > CICLO_S ? 0 : 1;                 // en la pausa final, se desvanecen
-    TRENES[id].forEach((m, j) => {
-      const d = dRod + (2 - j) * sepKm;                      // j=0 fresadora (adelante) … j=2 rodillo
-      const dentro = d >= 0 && d <= cam.len && (completo || j === 2);
-      m.el.style.setProperty('--k', k);
-      m.inner.style.opacity = dentro ? atenuar : 0;
-      if (!dentro) return;
-      const pt = puntoEn(cam, d);
-      const e = Math.max(cam.len * 0.002, sepKm * 0.15);
-      const a = map.project(puntoEn(cam, d - e)), b = map.project(puntoEn(cam, d + e));
-      let ang = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI, voltear = 1;
-      if (ang > 90 || ang < -90) { voltear = -1; ang = ang > 0 ? ang - 180 : ang + 180; }
-      m.inner.style.transform = `rotate(${ang.toFixed(1)}deg) scaleX(${voltear})`;
-      m.mk.setLngLat(pt);
-    });
-    if (dRod > 0) avance.push({ type: 'Feature', properties: { id: +id, color: props.color },
-      geometry: { type: 'LineString', coordinates: hasta(cam, Math.min(dRod, cam.len)) } });
-  }
-  if (ahora - ultimoAvance > 60) {                           // la línea pavimentada, ~16 veces por segundo
-    ultimoAvance = ahora;
-    ultimoTrazo = { type: 'FeatureCollection', features: avance };
-    const s = map.getSource('avance'); if (s) s.setData(ultimoTrazo);
-  }
+  [...ESC.partes, ...ESC.vehiculos].forEach(m => m.el.style.setProperty('--k', k));
+  if (ESC.tipo === 'ejecucion') {
+    const avance = moverTren(t, k);
+    if (ahora - ultimoAvance > 60) { ultimoAvance = ahora; pavimento(avance); }   // ~16 veces por segundo
+  } else if (ESC.tipo === 'finalizada') moverTrafico(t, k);
 }
 requestAnimationFrame(cuadro);
 
-// Botón "Máquinas": oculta o muestra el tren (no frena nada; el flujo del vector sigue)
-$('b-maq').onclick = () => {
-  maquinas = !maquinas;
-  $('b-maq').classList.toggle('on', maquinas);
-  if (maquinas) tSel = tiempo();          // al volver a mostrarlas, el tren arranca desde el inicio
+// Botón "Animación": oculta o muestra la escena de la obra elegida (el flujo del vector sigue siempre)
+$('b-anim').onclick = () => {
+  animar = !animar;
+  $('b-anim').classList.toggle('on', animar);
+  quitarEscena();                          // al volver a prenderla, arranca desde el principio
 };
 
 // ---------------------------------------------------------------- interacción con el mapa
@@ -897,7 +1277,9 @@ function marcar(id) {
 map.on('mousemove', 'o-hit', e => {
   const p = e.features[0].properties;
   marcar(p.id); map.getCanvas().style.cursor = 'pointer';
-  tip.innerHTML = `<b>${esc(p.obra)}</b><br>RN ${esc(p.ruta)} · ${num(p.km)} km · ${esc(p.estado)}`;
+  tip.innerHTML = `<b>${esc(p.obra)}</b><br>RN ${esc(p.ruta)} · ${num(p.km)} km · ` +
+    `<span style="color:${p.color};font-weight:700">${esc(p.estado)}</span>` +
+    (p.avance == null ? '' : ` · ${num(p.avance, 1)} %`);
   tip.style.left = (e.point.x + 14) + 'px'; tip.style.top = (e.point.y + 12) + 'px'; tip.style.display = 'block';
 });
 map.on('mouseleave', 'o-hit', () => { marcar(null); map.getCanvas().style.cursor = ''; tip.style.display = 'none'; });
@@ -914,22 +1296,64 @@ function encuadrar(ids, maxZoom) {
   const c = caja(ids); if (!c) return;
   map.fitBounds(c, { padding: pad(), maxZoom: maxZoom || 12, duration: 1400, essential: true });
 }
-$('b-todo').onclick = () => { elegir(null); encuadrar(Object.keys(CAM), 8); };
+$('b-todo').onclick = () => { elegir(null); encuadrar(VISIBLES.map(f => f.properties.id), 8); };
+function vistaInicial() {          // sin filtros: la vista de Córdoba; con filtros: las obras filtradas
+  if (D.vistaInicial && !FIL.estado && !FIL.distrito) map.fitBounds(D.vistaInicial, { padding: pad(), duration: 1400, essential: true });
+  else if (VISIBLES.length) encuadrar(VISIBLES.map(f => f.properties.id), 8);
+}
 
 // ---------------------------------------------------------------- panel
 function datoFila(k, v) { return v === '' || v == null ? '' : `<tr><td>${esc(k)}</td><td>${v}</td></tr>`; }
 
+const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const MES3 = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+function partes(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? [+m[1], +m[2], +m[3]] : null; }
+function fechaLarga(iso) {          // '2027-07-01' -> 'Julio 2027' · '2026-09-18' -> '18 de septiembre 2026'
+  const p = partes(iso); if (!p) return '';
+  const t = p[2] === 1 ? `${MESES[p[1] - 1]} ${p[0]}` : `${p[2]} de ${MESES[p[1] - 1]} ${p[0]}`;
+  return t[0].toUpperCase() + t.slice(1);
+}
+function fechaCorta(iso) {          // '2026-09-01' -> 'sep 26'
+  const p = partes(iso); if (!p) return 's/f';
+  return (p[2] === 1 ? '' : p[2] + ' ') + `${MES3[p[1] - 1]} ${String(p[0]).slice(2)}`;
+}
+const finObra = p => fechaLarga(p.fecha_fin) || p.fecha_fin_txt || '';
+
+// ---------------------------------------------------------------- anillo de avance físico (20 segmentos)
+const SEGMENTOS = 20;
+function anillo(pct, color) {
+  const llenos = pct == null ? 0 : Math.round(Math.max(0, Math.min(100, pct)) / (100 / SEGMENTOS));
+  let s = `<svg viewBox="0 0 120 120" role="img" aria-label="Avance físico ${pct == null ? 'sin dato' : num(pct, 1) + ' %'}">`;
+  for (let i = 0; i < SEGMENTOS; i++) {
+    s += `<rect class="seg" data-lleno="${i < llenos ? 1 : 0}" x="54.5" y="8.5" width="11" height="11" rx="2.6"
+            transform="rotate(${i * 360 / SEGMENTOS} 60 60)" fill="rgba(255,255,255,.14)"
+            style="transition-delay:${i * 35}ms"/>`;
+  }
+  s += `<text class="pct" x="60" y="61" text-anchor="middle" dominant-baseline="middle">${pct == null ? '–' : num(pct, 1) + '%'}</text></svg>`;
+  return s;
+}
+function llenarAnillo(color) {      // se llenan de a uno, como una carga
+  requestAnimationFrame(() => requestAnimationFrame(() =>
+    document.querySelectorAll('.anillo .seg[data-lleno="1"]').forEach(r => r.setAttribute('fill', color))));
+}
+
+// ---------------------------------------------------------------- lista de obras
 function lista() {
+  pararTL();
   $('volver').innerHTML = ''; $('panel-tit').textContent = 'Obras';
-  const km = OBRAS.reduce((s, f) => s + (f.properties.km || 0), 0);
-  let h = `<p class="resumen">${OBRAS.length} obras · ${num(km)} km · elegí una para ver el tren de obra, fotos y videos</p>`;
-  for (const f of OBRAS) {
-    const p = f.properties, foto = (D.media[p.id]?.fotos || [])[0];
+  const km = VISIBLES.reduce((s, f) => s + (f.properties.km || 0), 0);
+  let h = VISIBLES.length
+    ? `<p class="resumen">${VISIBLES.length} obras · ${num(km)} km · elegí una para ver su animación y su avance</p>`
+    : '<p class="vacio">Ninguna obra con esos filtros.</p>';
+  for (const f of VISIBLES) {
+    const p = f.properties, docs = D.media[p.id] || [];
+    const ult = [...docs].reverse().find(d => d.thumb);
     h += `<div class="tarjeta" data-id="${p.id}" style="--c:${p.color}">
-      <div class="mini" style="${foto ? `background-image:url('${esc(foto.thumb)}')` : ''}">${foto ? '' : '🚧'}</div>
-      <div><div class="t">${esc(p.obra)}</div>
-        <div class="m">RN ${esc(p.ruta)} · ${num(p.km)} km · ${esc(p.estado)}</div>
-        <div class="m">📷 ${p.n_fotos} · 🎬 ${p.n_videos}${p.fotos_act ? ' · ' + esc(p.fotos_act) : ''}</div></div></div>`;
+      <div class="mini" style="${ult ? `background-image:url('${esc(ult.thumb)}')` : ''}">${ult ? '' : ICONO[p.tipo] || ICONO.otro}</div>
+      <div style="flex:1;min-width:0"><div class="t">${esc(p.obra)}</div>
+        <div class="m">RN ${esc(p.ruta_txt || p.ruta)} · ${num(p.km)} km · <b style="color:${p.color}">${esc(p.estado)}</b></div>
+        <div class="m">${p.avance == null ? 'Avance s/d' : 'Avance ' + num(p.avance, 1) + ' %'} · 🖼 ${p.n_docs}${p.ultima ? ' · últ. ' + fechaCorta(p.ultima) : ''}</div>
+        <div class="mini-barra"><i style="width:${Math.max(0, Math.min(100, p.avance || 0))}%;background:${p.color}"></i></div></div></div>`;
   }
   $('cuerpo').innerHTML = h;
   document.querySelectorAll('.tarjeta').forEach(t => {
@@ -939,46 +1363,123 @@ function lista() {
   });
 }
 
-let pestana = 'fotos';
+// ---------------------------------------------------------------- detalle de la obra
 function detalle(id) {
-  const p = PORID[id], m = D.media[id] || { fotos: [], videos: [] };
+  pararTL();
+  const p = PORID[id], docs = D.media[id] || [];
   $('volver').innerHTML = '<button class="btn" id="b-volver" title="Volver a la lista">‹</button>';
-  $('b-volver').onclick = () => { elegir(null); encuadrar(Object.keys(CAM), 8); };
-  $('panel-tit').textContent = `Obra ${id}`;
-  if (!m.fotos.length && m.videos.length) pestana = 'videos';
-  const distrito = p.distrito == null ? '' : esc(p.distrito + (p.distrito_nombre ? ' · ' + p.distrito_nombre : ''));
-  let h = `<div><span class="chip" style="background:${p.color};color:#111">${esc(p.area || 'Obra')}</span>
-             <span class="chip">RN ${esc(p.ruta)}</span><span class="chip">${esc(p.estado)}</span></div>
+  $('b-volver').onclick = () => { elegir(null); vistaInicial(); };
+  $('panel-tit').textContent = `ID SIGO ${id}`;
+  const fin = finObra(p);
+  let h = `<div><span class="chip" style="background:${p.color};color:#111">${esc(p.estado || 'Sin estado')}</span>
+             <span class="chip">RN ${esc(p.ruta_txt || p.ruta)}</span></div>
     <div class="det-titulo">${esc(p.obra)}</div>
-    <table class="datos">${datoFila('Tramo', esc(p.tramo))}${datoFila('Sección', esc(p.seccion))}
-      ${datoFila('Longitud', p.km == null ? '' : num(p.km, 2) + ' km')}${datoFila('Distrito', distrito)}
-      ${datoFila('ID SIGO', p.id_sigo == null ? '' : esc(p.id_sigo))}${datoFila('Fotos al', esc(p.fotos_act))}
+    <div class="resumen-obra">
+      <div class="anillo"><div class="rot">% de avance</div>${anillo(p.avance, p.color)}</div>
+      <div class="claves">
+        <div><div class="k">Fecha de finalización</div><div class="v">${esc(fin || '–')}</div></div>
+        <div><div class="k">Longitud</div><div class="v">${p.km == null ? '–' : num(p.km, 2) + ' km'}</div></div>
+      </div>
+    </div>
+    <table class="datos">${datoFila('Distrito', esc(p.distrito))}${datoFila('ID SIGO', esc(id))}
+      ${datoFila('Ruta', esc(p.ruta_txt || p.ruta))}${datoFila('Obra', esc(p.obra))}
+      ${datoFila('Tramo', esc(p.tramo))}${datoFila('Sección', esc(p.seccion))}
+      ${datoFila('Estado', p.estado ? `<span class="punto" style="background:${p.color}"></span>${esc(p.estado)}` : '')}
       ${p.trazado === 'recta' ? datoFila('Trazado', 'línea recta (la ruta no está en la red)') : ''}</table>
-    <div class="pestanas">
-      <button class="btn ${pestana === 'fotos' ? 'on' : ''}" data-p="fotos">📷 Fotos (${m.fotos.length})</button>
-      <button class="btn ${pestana === 'videos' ? 'on' : ''}" data-p="videos">🎬 Videos (${m.videos.length})</button></div>
-    <div class="galeria" id="galeria"></div>`;
+    <div id="avance-img"></div>`;
   $('cuerpo').innerHTML = h;
-  document.querySelectorAll('.pestanas button').forEach(b => b.onclick = () => { pestana = b.dataset.p; detalle(id); });
-  const items = m[pestana];
-  const g = $('galeria');
-  if (!items.length) { g.outerHTML = `<p class="vacio">Esta obra no tiene ${pestana} cargad${pestana === 'fotos' ? 'as' : 'os'}.</p>`; return; }
-  g.innerHTML = items.map((it, i) => `<div class="cel" data-i="${i}">
-      ${it.thumb ? `<img loading="lazy" src="${esc(it.thumb)}" alt="">` : ''}
-      ${pestana === 'videos' ? '<div class="play"><b>▶</b></div>' : ''}</div>`).join('');
-  g.querySelectorAll('.cel').forEach(c => {
-    c.onclick = () => abrir(id, pestana, +c.dataset.i);
-    const img = c.querySelector('img');
-    if (img) img.onerror = () => { img.remove(); c.insertAdjacentHTML('afterbegin', `<div class="falla">No se pudo mostrar.<br>¿Está compartida como "Cualquier persona con el enlace"?<a href="${esc(items[+c.dataset.i].link)}" target="_blank" onclick="event.stopPropagation()">Abrir en Drive ↗</a></div>`); };
+  llenarAnillo(p.color);
+  lineaTiempo(id, p, docs);
+}
+
+// ---------------------------------------------------------------- imágenes de avance con barra temporal
+let TL = null;
+function pararTL() {
+  if (TL && TL.timer) clearInterval(TL.timer);
+  if (TL) TL.timer = null;
+  const b = $('tl-play'); if (b) b.textContent = '▶';
+}
+function lineaTiempo(id, p, docs) {
+  const caja = $('avance-img');
+  if (!docs.length) {
+    caja.innerHTML = `<div class="tl-tit"><b>Avance en imágenes</b></div>
+      <div class="sin-img">${ICONO[p.tipo] || ICONO.otro}<div>Esta obra todavía no tiene imágenes ni videos de avance cargados.</div></div>`;
+    return;
+  }
+  // Agrupar por fecha (ya vienen ordenadas; las que no tienen fecha, al final)
+  const grupos = [];
+  docs.forEach((d, i) => {
+    const k = d.fecha || '';
+    let g = grupos[grupos.length - 1];
+    if (!g || g.fecha !== k) { g = { fecha: k, items: [] }; grupos.push(g); }
+    g.items.push(Object.assign({ i }, d));
   });
+  const n = grupos.length, ult = n - 1;
+  const clase = k => k === 1 ? 'n1' : k <= 4 ? 'n' + k : 'muchas';
+  // Etiquetas: como mucho 5 (primera, última y algunas intermedias), para que no se pisen
+  const salto = Math.max(1, Math.ceil((n - 1) / 4));
+  const conEtq = new Set([0, ult]);
+  for (let gi = salto; gi < ult; gi += salto) if (ult - gi >= salto * 0.75) conEtq.add(gi);
+  const pos = g => n > 1 ? (g / (n - 1)) * 100 : 0;
+  let h = `<div class="tl-tit"><b>Avance en imágenes</b>
+      <span>${docs.length} archivo${docs.length > 1 ? 's' : ''} · ${n} fecha${n > 1 ? 's' : ''}</span></div>
+    <div class="escena"><div class="sello" id="sello"></div>
+      ${grupos.map((g, gi) => `<div class="capa ${clase(g.items.length)}" data-g="${gi}">${g.items.map(it =>
+        `<div class="cel" data-i="${it.i}">${it.thumb ? `<img src="${esc(it.thumb)}" alt="">` : ''}<span class="lupa">⤢ ver</span></div>`).join('')}</div>`).join('')}
+    </div>`;
+  if (n > 1) {
+    h += `<div class="tl" style="--c:${p.color}"><div class="tl-fila">
+        <button class="btn" id="tl-ant" title="Fecha anterior">‹</button>
+        <button class="btn" id="tl-play" title="Recorrer las fechas">▶</button>
+        <div class="tl-pista"><div class="tl-riel"><div class="tl-hecho" id="tl-hecho"></div>
+          ${grupos.map((g, gi) => `<div class="tl-marca" style="left:${pos(gi)}%"></div>` +
+            (conEtq.has(gi)
+              ? `<div class="tl-etq ${gi === 0 ? 'borde-i' : gi === ult ? 'borde-d' : ''}" data-g="${gi}" style="left:${pos(gi)}%">${fechaCorta(g.fecha)}</div>` : '')).join('')}
+          </div>
+          <input type="range" id="tl-rango" min="0" max="${ult}" step="1" value="${ult}" aria-label="Fecha de las imágenes"></div>
+        <button class="btn" id="tl-sig" title="Fecha siguiente">›</button></div></div>`;
+  }
+  caja.innerHTML = h;
+  TL = { id, grupos, g: ult, timer: null };
+  caja.querySelectorAll('.cel').forEach(c => {
+    c.onclick = () => abrir(id, +c.dataset.i);
+    const img = c.querySelector('img');
+    if (img) img.onerror = () => { img.remove(); c.insertAdjacentHTML('afterbegin', `<div class="falla">No se pudo mostrar.<br>¿Está compartida como "Cualquier persona con el enlace"?<a href="${esc(docs[+c.dataset.i].link)}" target="_blank" onclick="event.stopPropagation()">Abrir en Drive ↗</a></div>`); };
+  });
+  if (n > 1) {
+    $('tl-rango').oninput = e => { pararTL(); irA(+e.target.value); };
+    $('tl-ant').onclick = () => { pararTL(); irA(TL.g - 1); };
+    $('tl-sig').onclick = () => { pararTL(); irA(TL.g + 1); };
+    caja.querySelectorAll('.tl-etq').forEach(e => e.onclick = () => { pararTL(); irA(+e.dataset.g); });
+    $('tl-play').onclick = () => {
+      if (TL.timer) { pararTL(); return; }
+      if (TL.g >= ult) irA(0);                          // desde el final, vuelve a empezar
+      $('tl-play').textContent = '⏸';
+      TL.timer = setInterval(() => { if (TL.g >= ult) pararTL(); else irA(TL.g + 1); }, 2200);
+    };
+  }
+  irA(ult);                                             // arranca en la fecha más reciente
+}
+function irA(g) {
+  const n = TL.grupos.length;
+  g = Math.max(0, Math.min(n - 1, g));
+  TL.g = g;
+  document.querySelectorAll('.capa').forEach(c => c.classList.toggle('on', +c.dataset.g === g));
+  const gr = TL.grupos[g];
+  $('sello').textContent = (fechaLarga(gr.fecha) || 'Sin fecha') + (gr.items.length > 1 ? ` · ${gr.items.length} archivos` : '');
+  if (n > 1) {
+    $('tl-rango').value = g;
+    $('tl-hecho').style.width = (g / (n - 1) * 100) + '%';
+    document.querySelectorAll('.tl-etq').forEach(e => e.classList.toggle('on', +e.dataset.g === g));
+    $('tl-ant').disabled = g === 0; $('tl-sig').disabled = g === n - 1;
+  }
 }
 
 function elegir(id) {
-  if (id !== sel) { apagarTrenes(); tSel = tiempo(); }
+  if (id !== sel) quitarEscena();
   sel = id;
   resaltar();
   if (id == null) { lista(); return; }
-  pestana = 'fotos';
   document.body.classList.remove('sin-panel');
   detalle(id);
   encuadrar([id], 11);
@@ -986,17 +1487,22 @@ function elegir(id) {
 $('b-cerrar').onclick = () => { document.body.classList.add('sin-panel'); };
 $('b-abrir').onclick = () => { document.body.classList.remove('sin-panel'); };
 
-// ---------------------------------------------------------------- visor de fotos y videos
+// ---------------------------------------------------------------- visor ampliado (imágenes y videos juntos, por fecha)
 let LB = null;
-function abrir(id, tipo, i) { LB = { items: (D.media[id] || {})[tipo] || [], tipo, i }; mostrar(); $('lb').classList.add('on'); }
+function abrir(id, i) { pararTL(); LB = { items: D.media[id] || [], i }; mostrar(); $('lb').classList.add('on'); }
 function mostrar() {
-  const { items, tipo, i } = LB, it = items[i];
-  $('lb-medio').innerHTML = tipo === 'fotos'
-    ? `<img src="${esc(it.full)}" alt="" onerror="this.outerHTML='<div class=&quot;falla&quot; style=&quot;position:static&quot;>No se pudo mostrar la foto. ¿Está compartida como &quot;Cualquier persona con el enlace&quot;?</div>'">`
-    : `<iframe src="${esc(it.embed)}" allow="autoplay; fullscreen" allowfullscreen></iframe>`;
-  $('lb-pie').innerHTML = `${tipo === 'fotos' ? 'Foto' : 'Video'} ${i + 1} de ${items.length}` +
+  const { items, i } = LB, it = items[i];
+  // El visor de Drive (/preview) muestra tanto imágenes como videos
+  $('lb-medio').innerHTML = it.embed
+    ? `<iframe src="${esc(it.embed)}" allow="autoplay; fullscreen" allowfullscreen></iframe>`
+    : `<img src="${esc(it.full)}" alt="" onerror="this.outerHTML='<div class=&quot;falla&quot; style=&quot;position:static&quot;>No se pudo mostrar. ¿Está compartida como &quot;Cualquier persona con el enlace&quot;?</div>'">`;
+  $('lb-pie').innerHTML = `<b>${esc(fechaLarga(it.fecha) || 'Sin fecha')}</b> · ${i + 1} de ${items.length}` +
     (it.link ? `<a href="${esc(it.link)}" target="_blank">Abrir en Drive ↗</a>` : '');
   $('lb-ant').style.visibility = $('lb-sig').style.visibility = items.length > 1 ? 'visible' : 'hidden';
+  if (TL && TL.id === sel) {                            // la barra temporal acompaña lo que se está viendo
+    const g = TL.grupos.findIndex(gr => gr.items.some(x => x.i === i));
+    if (g >= 0 && g !== TL.g) irA(g);
+  }
 }
 function mover(n) { if (!LB) return; LB.i = (LB.i + n + LB.items.length) % LB.items.length; mostrar(); }
 function cerrarLB() { $('lb').classList.remove('on'); $('lb-medio').innerHTML = ''; LB = null; }
@@ -1009,9 +1515,62 @@ addEventListener('keydown', e => {
 
 // ---------------------------------------------------------------- cabecera
 $('titulo').textContent = D.titulo;
-const kmTot = OBRAS.reduce((s, f) => s + (f.properties.km || 0), 0);
-$('sub').textContent = `${OBRAS.length} obras · ${num(kmTot)} km`;
-$('leyenda').innerHTML = D.areas.map(([a, c]) => `<span><i style="background:${c}"></i>${esc(a)}</span>`).join('');
+// ---------------------------------------------------------------- filtros (estado y distrito)
+// Cada desplegable sólo ofrece valores que tienen alguna obra (teniendo en cuenta el otro filtro).
+const FIL = { estado: '', distrito: '' };
+const pasa = (p, f = FIL) => (!f.estado || p.estado_ley === f.estado) && (!f.distrito || p.distrito === f.distrito);
+let VISIBLES = OBRAS;
+const ORDEN_ESTADO = D.estados.map(e => e[0]);
+
+function conteo(campo, filtro) {
+  const m = new Map();
+  for (const f of OBRAS) {
+    const p = f.properties, v = p[campo];
+    if (v && pasa(p, filtro)) m.set(v, (m.get(v) || 0) + 1);
+  }
+  return m;
+}
+function opciones() {
+  const est = conteo('estado_ley', { estado: '', distrito: FIL.distrito });
+  const dis = conteo('distrito', { estado: FIL.estado, distrito: '' });
+  if (FIL.estado && !est.has(FIL.estado)) FIL.estado = '';
+  if (FIL.distrito && !dis.has(FIL.distrito)) FIL.distrito = '';
+  const ests = [...est.keys()].sort((a, b) => ORDEN_ESTADO.indexOf(a) - ORDEN_ESTADO.indexOf(b));
+  const diss = [...dis.keys()].sort((a, b) => a.localeCompare(b, 'es'));
+  $('f-estado').innerHTML = `<option value="">Estado: todos</option>` +
+    ests.map(v => `<option value="${esc(v)}"${v === FIL.estado ? ' selected' : ''}>${esc(v)} (${est.get(v)})</option>`).join('');
+  $('f-distrito').innerHTML = `<option value="">Distrito: todos</option>` +
+    diss.map(v => `<option value="${esc(v)}"${v === FIL.distrito ? ' selected' : ''}>${esc(v)} (${dis.get(v)})</option>`).join('');
+  $('f-estado').classList.toggle('activo', !!FIL.estado);
+  $('f-distrito').classList.toggle('activo', !!FIL.distrito);
+  $('f-limpiar').style.display = FIL.estado || FIL.distrito ? '' : 'none';
+}
+function filtroMapa() {
+  if (!map.getLayer('o-base')) return;
+  const todas = VISIBLES.length === OBRAS.length;
+  const f = todas ? null : ['in', ['get', 'id'], ['literal', VISIBLES.map(o => o.properties.id)]];
+  for (const capa of ['o-halo', 'o-base', 'o-flujo', 'o-ext', 'o-hit']) if (map.getLayer(capa)) map.setFilter(capa, f);
+}
+function cabecera() {
+  const km = VISIBLES.reduce((s, f) => s + (f.properties.km || 0), 0);
+  const n = VISIBLES.length === OBRAS.length ? `${OBRAS.length} obras` : `${VISIBLES.length} de ${OBRAS.length} obras`;
+  $('sub').textContent = `${n} · ${num(km)} km`;
+}
+function filtrar() {
+  opciones();
+  VISIBLES = OBRAS.filter(f => pasa(f.properties));
+  filtroMapa();
+  cabecera();
+  elegir(null);                                       // vuelve a la lista con el resultado
+  vistaInicial();
+}
+$('f-estado').onchange = e => { FIL.estado = e.target.value; filtrar(); };
+$('f-distrito').onchange = e => { FIL.distrito = e.target.value; filtrar(); };
+$('f-limpiar').onclick = () => { FIL.estado = ''; FIL.distrito = ''; filtrar(); };
+opciones();
+
+cabecera();
+$('leyenda').innerHTML = D.estados.map(([a, c]) => `<span><i style="background:${c}"></i>${esc(a)}</span>`).join('');
 lista();
 new ResizeObserver(() => map.resize()).observe(document.body);
 </script></body></html>"""
@@ -1037,11 +1596,11 @@ def componente_visor(D, firma):
             'obras': json.loads(O[props + ['geometry']].to_json(drop_id=True)),
             'caminos': {str(k): v for k, v in D['caminos'].items()},
             'extremos': {'type': 'FeatureCollection', 'features': extremos},
-            'media': {str(i): {'fotos': D['fotos'].get(i, []), 'videos': D['videos'].get(i, [])} for i in O['id']},
+            'media': {str(i): D['docs'].get(i, []) for i in O['id']},
             'red': json.loads(D['red'].to_json(drop_id=True)) if D['red'] is not None else None,
             'prov': json.loads(D['prov'].to_json(drop_id=True)) if D['prov'] is not None else None,
-            'areas': [[a, c] for a, c in D['colores'].items()],
-            'limites': [[float(caja[0]), float(caja[1])], [float(caja[2]), float(caja[3])]],
+            'estados': D['estados'],
+            'limites': [[float(caja[0]), float(caja[1])], [float(caja[2]), float(caja[3])]], 'vistaInicial': VISTA_INICIAL,
             'mapaOscuroUrl': MAPA_OSCURO_URL, 'mapaClaroUrl': MAPA_CLARO_URL, 'fondoInicial': FONDO_INICIAL, 'titulo': TITULO,
         }
         os.makedirs(carpeta, exist_ok=True)
@@ -1147,7 +1706,10 @@ try:
     FIRMA = firma_archivos(PATH_SHP, PATH_BASE, PATH_PROVINCIAS)
     D = procesar(PATH_SHP, PATH_BASE, PATH_PROVINCIAS, FIRMA)
 except Exception as e:  # noqa: BLE001
-    st.error(f'No se pudieron procesar los datos: {e}')
+    import traceback
+    traceback.print_exc()                       # detalle completo en ver_log()
+    st.error(f'No se pudieron procesar los datos: {e}\n\nArchivos: base `{PATH_BASE}` · red vial `{PATH_SHP}` · '
+             f'provincias `{PATH_PROVINCIAS}`. El detalle está en el log (celda ver_log()).')
     st.stop()
 
 visor = componente_visor(D, FIRMA)
