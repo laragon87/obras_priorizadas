@@ -98,11 +98,11 @@ MAPA_OSCURO_URL = 'https://tiles.openfreemap.org/styles/dark'
 MAPA_CLARO_URL = 'https://tiles.openfreemap.org/styles/positron'
 MAPLIBRE_URL = 'https://unpkg.com/maplibre-gl@5/dist/maplibre-gl'
 FONDO_INICIAL = 'satelite'          # 'satelite' · 'oscuro' · 'claro'
-# Vista al abrir: caja [[oeste, sur], [este, norte]] en grados. Centrada en Córdoba, con las provincias
-# vecinas y sin países limítrofes. None = encuadrar todas las obras.
-VISTA_INICIAL = [[-68.8, -33.6], [-59.4, -29.2]]
-# Tramos en RUTA PROVINCIAL: (ID de la obra, ruta). Se muestran como "RP" en vez de "RN" y, como no están
-# en la capa de la Red Vial Nacional, se dibujan en línea recta entre sus coordenadas (sin aviso).
+# Vista al abrir: caja [[oeste, sur], [este, norte]] en grados que tiene que quedar a la vista (de Tucumán a
+# Neuquén, con Córdoba al centro). None = encuadrar todas las obras.
+VISTA_INICIAL = [[-71.0, -40.0], [-59.8, -26.3]]
+# Tramos en RUTA PROVINCIAL: (ID de la obra, ruta). Sólo cambia el texto ("RP" en vez de "RN");
+# el dibujo sobre el mapa es el mismo que para cualquier otra ruta (se traza sobre el shp).
 RUTAS_PROVINCIALES = {(4383, '307')}
 
 DIST_MAX_SNAP_M = 2000   # aviso si una coordenada queda a más de esto de la ruta
@@ -434,11 +434,8 @@ def procesar(path_shp, path_base, path_prov, firma):
             if any(vacio(tr[c]) for c in ('lat_ini', 'lon_ini', 'lat_fin', 'lon_fin')):
                 log.append(f'✗ {etq}: faltan coordenadas; no se dibuja.')
                 continue
-            if provincial:       # no está en la Red Vial Nacional: línea recta entre inicio y fin
-                geom, origen = LineString([(tr['lon_ini'], tr['lat_ini']), (tr['lon_fin'], tr['lat_fin'])]), 'provincial'
-            else:
-                geom, origen = trazar({**tr.to_dict(), '_ruta': ruta}, etq)
-                rutas_obras.add(ruta)
+            geom, origen = trazar({**tr.to_dict(), '_ruta': ruta}, etq)
+            rutas_obras.add(ruta)
             geom = solo_lineas(geom) or geom
             lineas += [geom] if geom.geom_type == 'LineString' else list(getattr(geom, 'geoms', []))
             info.append({'ruta': ruta, 'ruta_txt': txt(tr['ruta']), 'sigla': sigla, 'tramo': txt(tr['tramo']),
