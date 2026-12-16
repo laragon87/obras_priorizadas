@@ -6,7 +6,8 @@
 #           con movimiento: flujo animado sobre el tramo y, en la obra elegida, una animación según su estado:
 #           ejecución = tren de 3 máquinas que pavimenta; finalizada = corte de cinta y tránsito;
 #           licitación = sobre y firma del contrato; neutralizada = valla y obrero "acá no pasa nada".
-#           Filtros por estado y distrito arriba del panel.
+#           Filtros por estado y distrito arriba del panel. Una obra puede tener varios tramos (p. ej. en
+#           dos rutas): cada uno se traza sobre su ruta y la animación corre en todos.
 #           El color de cada obra sale de su ESTADO (finalizada, ejecución, licitación, neutralizada).
 #           Panel flotante: lista de obras y, al elegir una, sus datos, el anillo de avance físico
 #           y las imágenes de avance con una barra temporal para recorrerlas por fecha.
@@ -33,7 +34,7 @@ import shapely
 import streamlit as st
 import streamlit.components.v1 as components
 from scipy.spatial import cKDTree
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, MultiLineString, Point
 from shapely.ops import linemerge
 
 st.set_page_config(page_title='Obras priorizadas', page_icon='🚧', layout='wide',
@@ -322,6 +323,11 @@ def procesar(path_shp, path_base, path_prov, firma):
             raise ValueError(f'{path_base} es de la versión anterior (fotos/videos). Generá la base nueva con '
                              'generar_base_obras a partir de DISTRITOS, OBRAS_LEANDRO y documentos.') from e
         raise
+    try:        # cada obra tiene uno o más tramos (varias filas con el mismo ID en OBRAS_LEANDRO)
+        T = leer_sqlite(path_base, {'t': 'SELECT * FROM tramo ORDER BY id_obra, orden'})['t']
+    except Exception:  # noqa: BLE001  (base anterior, sin tabla tramo: un tramo por obra)
+        T = B['obra'][['id_obra', 'ruta', 'tramo', 'seccion', 'km', 'lat_ini', 'lon_ini', 'lat_fin', 'lon_fin']].copy()
+        T['orden'] = 1
     meta = dict(zip(B['meta']['clave'], B['meta']['valor']))
     log.append(f"Base generada {meta.get('generado', '?')}: {meta.get('errores', '?')} errores y "
                f"{meta.get('avisos', '?')} avisos en el control de calidad")
@@ -398,47 +404,9 @@ def procesar(path_shp, path_base, path_prov, firma):
         docs.setdefault(int(r['id_obra']), []).append(
             doc_urls(txt(r['enlace']), txt(r.get('drive_id')), txt(r.get('fecha'))[:10] or None))
 
-    # ---- Obras ----
-    filas = []
-    for _, f in B['obra'].iterrows():
-        f = f.copy()
-        f['_ruta'] = norm_ruta(f['ruta'])
-        i = int(f['id_obra'])
-        etq = f'Obra {i} · RN {f["_ruta"]}'
-        if any(vacio(f[c]) for c in ('lat_ini', 'lon_ini', 'lat_fin', 'lon_fin')):
-            log.append(f'✗ {etq}: faltan coordenadas; no se dibuja.')
-            continue
-        geom, origen = trazar(f, etq)
-        geom = solo_lineas(geom) or geom
-        estado_ley, color, claro, tipo = color_estado(f['estado'])
-        lista_docs = docs.get(i, [])
-        filas.append({
-            'id': i,                                            # ID SIGO (OBRAS_LEANDRO.ID)
-            'obra': txt(f['obra']), 'ruta': f['_ruta'], 'ruta_txt': txt(f['ruta']),
-            'distrito': txt(f['distrito_nombre']),
-            'tramo': txt(f['tramo']), 'seccion': txt(f['seccion']),
-            'km': None if vacio(f['km']) else float(f['km']),
-            'estado': txt(f['estado']), 'estado_ley': estado_ley, 'tipo': tipo, 'color': color, 'color_claro': claro,
-            'avance': None if vacio(f['avance_fisico']) else float(f['avance_fisico']),
-            'fecha_fin': txt(f['fecha_finalizacion'])[:10], 'fecha_fin_txt': txt(f['fecha_finalizacion_texto']),
-            'n_docs': len(lista_docs),
-            'ultima': next((d['fecha'] for d in reversed(lista_docs) if d['fecha']), ''),
-            'trazado': origen, 'geometry': geom,
-        })
-    O = gpd.GeoDataFrame(filas, geometry='geometry', crs=4326)
-    if O.empty:
-        raise ValueError('Ninguna obra tiene coordenadas para dibujar.')
-    log.append(f'Dibujadas {len(O)} de {len(B["obra"])} obras · {sum(map(len, docs.values()))} imágenes/videos')
-
-    # Leyenda: los 4 estados siempre, y "otro" sólo si aparece alguno fuera de la lista
-    estados = [[ley, c] for _, ley, c, _ in COLORES_ESTADO]
-    if (O['estado_ley'] == COLOR_OTRO_ESTADO[0]).any():
-        estados.append(list(COLOR_OTRO_ESTADO[:2]))
-
-    # Recorrido de cada obra (una sola línea continua, para el tren de máquinas)
-    caminos = {}
-    for _, r in O.iterrows():
-        g = r.geometry
+    # ---- Obras (cada una con sus tramos; cada tramo se traza sobre su propia ruta) ----
+    def camino(g):
+        """Coordenadas de un tramo como una sola línea continua (para el tren y el tránsito)."""
         partes = [g] if g.geom_type == 'LineString' else list(getattr(g, 'geoms', []))
         coords = []
         for p in partes:
@@ -447,20 +415,75 @@ def procesar(path_shp, path_base, path_prov, firma):
                     np.hypot(c[-1][0] - coords[-1][0], c[-1][1] - coords[-1][1]):
                 c = c[::-1]           # encadenar las piezas por su extremo más cercano
             coords += c
-        caminos[int(r['id'])] = coords
+        return coords
+
+    tramos_de = {int(i): g for i, g in T.groupby('id_obra')}
+    filas, caminos, tramos_info, rutas_obras = [], {}, {}, set()
+    for _, f in B['obra'].iterrows():
+        i = int(f['id_obra'])
+        g = tramos_de.get(i, T.iloc[0:0])
+        lineas, info = [], []
+        for _, tr in g.iterrows():
+            ruta = norm_ruta(tr['ruta'])
+            etq = f'Obra {i} · RN {ruta}' + (f' (tramo {int(tr["orden"])} de {len(g)})' if len(g) > 1 else '')
+            if any(vacio(tr[c]) for c in ('lat_ini', 'lon_ini', 'lat_fin', 'lon_fin')):
+                log.append(f'✗ {etq}: faltan coordenadas; no se dibuja.')
+                continue
+            geom, origen = trazar({**tr.to_dict(), '_ruta': ruta}, etq)
+            geom = solo_lineas(geom) or geom
+            lineas += [geom] if geom.geom_type == 'LineString' else list(getattr(geom, 'geoms', []))
+            rutas_obras.add(ruta)
+            info.append({'ruta': ruta, 'ruta_txt': txt(tr['ruta']), 'tramo': txt(tr['tramo']),
+                         'seccion': txt(tr['seccion']), 'km': None if vacio(tr['km']) else float(tr['km']),
+                         'trazado': origen, 'coords': camino(geom)})
+        if not info:
+            if len(g) == 0:
+                log.append(f'✗ Obra {i}: no tiene tramos; no se dibuja.')
+            continue
+        estado_ley, color, claro, tipo = color_estado(f['estado'])
+        lista_docs = docs.get(i, [])
+        caminos[i] = [t.pop('coords') for t in info]
+        tramos_info[i] = info
+        filas.append({
+            'id': i,                                            # ID SIGO (OBRAS_LEANDRO.ID)
+            'obra': txt(f['obra']),
+            'ruta': ' / '.join(dict.fromkeys(t['ruta'] for t in info)),
+            'ruta_txt': ' / '.join(dict.fromkeys(t['ruta_txt'] or t['ruta'] for t in info)),
+            'n_tramos': len(info),
+            'distrito': txt(f['distrito_nombre']),
+            'tramo': txt(f['tramo']), 'seccion': txt(f['seccion']),
+            'km': None if vacio(f['km']) else float(f['km']),
+            'estado': txt(f['estado']), 'estado_ley': estado_ley, 'tipo': tipo, 'color': color, 'color_claro': claro,
+            'avance': None if vacio(f['avance_fisico']) else float(f['avance_fisico']),
+            'fecha_fin': txt(f['fecha_finalizacion'])[:10], 'fecha_fin_txt': txt(f['fecha_finalizacion_texto']),
+            'n_docs': len(lista_docs),
+            'ultima': next((d['fecha'] for d in reversed(lista_docs) if d['fecha']), ''),
+            'trazado': 'recta' if any(t['trazado'] == 'recta' for t in info) else 'red',
+            'geometry': lineas[0] if len(lineas) == 1 else MultiLineString(lineas),
+        })
+    O = gpd.GeoDataFrame(filas, geometry='geometry', crs=4326)
+    if O.empty:
+        raise ValueError('Ninguna obra tiene coordenadas para dibujar.')
+    log.append(f'Dibujadas {len(O)} de {len(B["obra"])} obras ({sum(map(len, caminos.values()))} tramos) · '
+               f'{sum(map(len, docs.values()))} imágenes/videos')
+
+    # Leyenda: los 4 estados siempre, y "otro" sólo si aparece alguno fuera de la lista
+    estados = [[ley, c] for _, ley, c, _ in COLORES_ESTADO]
+    if (O['estado_ley'] == COLOR_OTRO_ESTADO[0]).any():
+        estados.append(list(COLOR_OTRO_ESTADO[:2]))
 
     # Red de contexto: sólo las rutas de las obras
     contexto = None
     if red is not None:
-        contexto = red[red['_ruta'].isin(set(O['ruta']))][['_ruta', 'geometry']].rename(columns={'_ruta': 'ruta'})
+        contexto = red[red['_ruta'].isin(rutas_obras)][['_ruta', 'geometry']].rename(columns={'_ruta': 'ruta'})
         contexto['geometry'] = contexto.geometry.simplify(0.0005)
-        faltan = sorted(set(O['ruta']) - set(red['_ruta']))
+        faltan = sorted(rutas_obras - set(red['_ruta']))
         if faltan:
             log.append(f'⚠ Rutas de obras que no están en el shp: {faltan}')
 
     for linea in log:      # queda en el log de Streamlit (ver_log() en Colab)
         print('[visor]', linea, flush=True)
-    return dict(O=O, caminos=caminos, docs=docs, red=contexto, prov=prov,
+    return dict(O=O, caminos=caminos, tramos=tramos_info, docs=docs, red=contexto, prov=prov,
                 estados=estados, meta=meta, log=log)
 
 
@@ -695,6 +718,13 @@ PLANTILLA = r"""<!doctype html>
   .filtros .btn { height:28px; padding:0 8px; flex:none; }
   /* Ícono del estado cuando la obra no tiene imágenes */
   .tarjeta .mini svg { width:50px; height:50px; }
+  .tramos { display:flex; flex-direction:column; gap:6px; }
+  .tramo-it { padding:8px 10px; border-radius:10px; border:1px solid var(--borde); border-left:4px solid var(--c);
+              background:rgba(255,255,255,.04); cursor:pointer; transition:background .15s; }
+  .tramo-it:hover, .tramo-it.on { background:rgba(255,255,255,.11); }
+  .tramo-cab { display:flex; align-items:center; justify-content:space-between; }
+  .tramo-cab .chip { margin:0; } .tramo-km { font-weight:700; font-size:12.5px; }
+  .tramo-t { font-size:12.8px; margin-top:4px; } .tramo-s { color:var(--tenue); font-size:12px; margin-top:1px; }
   .sin-img { display:flex; align-items:center; gap:12px; margin-top:6px; padding:10px 12px; border-radius:11px;
              border:1px dashed var(--borde); background:rgba(255,255,255,.03); color:var(--tenue); font-size:12.5px; }
   .sin-img svg { width:64px; height:64px; flex:none; }
@@ -780,12 +810,16 @@ function dist(a, b) {
   const h = Math.sin(dLa / 2) ** 2 + Math.cos(a[1] * rad) * Math.cos(b[1] * rad) * Math.sin(dLo / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
 }
+// CAM[id]: los tramos de la obra (uno o más), cada uno con sus coordenadas y km acumulados
 const CAM = {};
-for (const [id, c] of Object.entries(D.caminos)) {
-  const cum = [0];
-  for (let i = 1; i < c.length; i++) cum.push(cum[i - 1] + dist(c[i - 1], c[i]));
-  CAM[id] = { c, cum, len: cum[cum.length - 1] || 0 };
+for (const [id, lista] of Object.entries(D.caminos)) {
+  CAM[id] = lista.map(c => {
+    const cum = [0];
+    for (let i = 1; i < c.length; i++) cum.push(cum[i - 1] + dist(c[i - 1], c[i]));
+    return { c, cum, len: cum[cum.length - 1] || 0 };
+  });
 }
+const largoObra = id => (CAM[id] || []).reduce((s, k) => s + k.len, 0);
 function indice(k, d) {               // último vértice con km <= d
   let lo = 0, hi = k.cum.length - 1;
   while (lo < hi - 1) { const m = (lo + hi) >> 1; if (k.cum[m] <= d) lo = m; else hi = m; }
@@ -1147,7 +1181,7 @@ vigilar();
 //   finalizada   → corte de cinta al inicio, tramo asfaltado y tránsito de autos y camiones
 //   licitación   → sobre que se abre, sale el contrato y una lapicera lo firma (centrado en el tramo)
 //   neutralizada → valla y obrero que mira a los costados y se encoge de hombros (centrado en el tramo)
-let ESC = null;                  // { id, tipo, t0, partes: [marcadores], vehiculos: [marcadores] }
+let ESC = null;   // { id, tipo, t0, grupos: [{ cam, maq, veh, cinta } por tramo], unicos: [marcadores de la obra] }
 let t0 = performance.now(), ultimoAvance = 0, paso = -1;
 const VACIO_FC = { type: 'FeatureCollection', features: [] };
 let ultimoTrazo = VACIO_FC;
@@ -1159,36 +1193,42 @@ function marcador(html, clase, anchor, offset) {
   const mk = new maplibregl.Marker({ element: el, anchor: anchor || 'center', offset: offset || [0, 0] });
   return { el, inner: el.firstChild, mk };
 }
+function marcadores() {
+  if (!ESC) return [];
+  return [...ESC.unicos, ...ESC.grupos.flatMap(g => [...(g.maq || []), ...(g.veh || []), ...(g.cinta ? [g.cinta] : [])])];
+}
 function pavimento(features) {
   ultimoTrazo = { type: 'FeatureCollection', features };
   const s = map.getSource('avance'); if (s) s.setData(ultimoTrazo);
 }
 function quitarEscena() {
-  if (ESC) [...ESC.partes, ...ESC.vehiculos].forEach(m => m.mk.remove());
+  marcadores().forEach(m => m.mk.remove());
   ESC = null;
   pavimento([]);
 }
 function crearEscena(id) {
   quitarEscena();
-  const p = PORID[id], cam = CAM[id];
-  ESC = { id, tipo: p.tipo, t0: tiempo(), partes: [], vehiculos: [] };
-  if (!cam || !cam.len) return;
-  const medio = puntoEn(cam, cam.len / 2);
-  if (p.tipo === 'ejecucion') {
-    ESC.partes = TREN.map(t => marcador(SVG[t], 'maq'));
-    ESC.partes.forEach(m => { m.inner.style.opacity = 0; m.mk.setLngLat(cam.c[0]).addTo(map); });
-  } else if (p.tipo === 'finalizada') {
-    const c = marcador(ESCENA.cinta, 'escena-m e-cinta', 'bottom', [0, 6]);
-    c.mk.setLngLat(cam.c[0]).addTo(map);
-    ESC.partes = [c];
-    ESC.vehiculos = TRAFICO.map(v => Object.assign(marcador(VEH[v.tipo](v.color), 'veh v-' + v.tipo), v));
-    ESC.vehiculos.forEach(m => { m.inner.style.opacity = 0; m.mk.setLngLat(cam.c[0]).addTo(map); });
-    pavimento([{ type: 'Feature', properties: { id, color: p.color }, geometry: { type: 'LineString', coordinates: cam.c } }]);
-  } else if (p.tipo === 'licitacion' || p.tipo === 'neutralizada') {
+  const p = PORID[id], tramos = (CAM[id] || []).filter(k => k.len);
+  ESC = { id, tipo: p.tipo, t0: tiempo(), grupos: [], unicos: [] };
+  if (!tramos.length) return;
+  const oculto = (m, ll) => { m.inner.style.opacity = 0; m.mk.setLngLat(ll).addTo(map); return m; };
+  if (p.tipo === 'ejecucion') {                      // un tren en cada tramo
+    ESC.grupos = tramos.map(cam => ({ cam, maq: TREN.map(t => oculto(marcador(SVG[t], 'maq'), cam.c[0])) }));
+  } else if (p.tipo === 'finalizada') {              // cinta y tránsito en cada tramo; todos asfaltados
+    ESC.grupos = tramos.map(cam => {
+      const cinta = marcador(ESCENA.cinta, 'escena-m e-cinta', 'bottom', [0, 6]);
+      cinta.mk.setLngLat(cam.c[0]).addTo(map);
+      const veh = TRAFICO.map(v => oculto(Object.assign(marcador(VEH[v.tipo](v.color), 'veh v-' + v.tipo), v), cam.c[0]));
+      return { cam, cinta, veh };
+    });
+    pavimento(tramos.map(cam => ({ type: 'Feature', properties: { id, color: p.color },
+                                   geometry: { type: 'LineString', coordinates: cam.c } })));
+  } else if (p.tipo === 'licitacion' || p.tipo === 'neutralizada') {   // uno por obra, en su tramo más largo
+    const mayor = tramos.reduce((a, b) => (b.len > a.len ? b : a));
     const e = p.tipo === 'licitacion' ? marcador(ESCENA.sobre, 'escena-m e-sobre', 'center')
                                       : marcador(ESCENA.valla, 'escena-m e-valla', 'center');
-    e.mk.setLngLat(medio).addTo(map);
-    ESC.partes = [e];
+    e.mk.setLngLat(puntoEn(mayor, mayor.len / 2)).addTo(map);
+    ESC.unicos = [e];
   }
 }
 
@@ -1203,36 +1243,40 @@ function orientar(m, cam, d, sentido, e, carrilPx) {   // gira el dibujo según 
 }
 
 function moverTren(t, k) {
-  const cam = CAM[ESC.id], id = String(ESC.id);
   const ciclo = ((t - ESC.t0) % (CICLO_S + PAUSA_S));          // el tren arranca desde el inicio al elegirla
   const f = Math.min(1, ciclo / CICLO_S);
-  const medio = puntoEn(cam, cam.len / 2);
-  const sepKm = SEPARACION_PX * k * mPorPx(medio[1]) / 1000;
-  const completo = sepKm * 2.4 < cam.len * 0.8;               // si la obra se ve muy chica, sólo el rodillo
-  const largo = completo ? cam.len + sepKm * 2 : cam.len;      // el tren entra y sale entero
-  const dRod = f * largo - (completo ? sepKm * 2 : 0);
   const atenuar = ciclo > CICLO_S ? 0 : 1;                     // en la pausa final, se desvanecen
-  ESC.partes.forEach((m, j) => {
-    const d = dRod + (2 - j) * sepKm;                          // j=0 fresadora (adelante) … j=2 rodillo
-    const dentro = d >= 0 && d <= cam.len && (completo || j === 2);
-    m.inner.style.opacity = dentro ? atenuar : 0;
-    if (dentro) orientar(m, cam, d, 1, Math.max(cam.len * 0.002, sepKm * 0.15), 0);
-  });
-  return dRod > 0 ? [{ type: 'Feature', properties: { id: +id, color: PORID[id].color },
-    geometry: { type: 'LineString', coordinates: hasta(cam, Math.min(dRod, cam.len)) } }] : [];
+  const color = PORID[ESC.id].color, avance = [];
+  for (const { cam, maq } of ESC.grupos) {
+    const medio = puntoEn(cam, cam.len / 2);
+    const sepKm = SEPARACION_PX * k * mPorPx(medio[1]) / 1000;
+    const completo = sepKm * 2.4 < cam.len * 0.8;             // si el tramo se ve muy chico, sólo el rodillo
+    const largo = completo ? cam.len + sepKm * 2 : cam.len;    // el tren entra y sale entero
+    const dRod = f * largo - (completo ? sepKm * 2 : 0);
+    maq.forEach((m, j) => {
+      const d = dRod + (2 - j) * sepKm;                        // j=0 fresadora (adelante) … j=2 rodillo
+      const dentro = d >= 0 && d <= cam.len && (completo || j === 2);
+      m.inner.style.opacity = dentro ? atenuar : 0;
+      if (dentro) orientar(m, cam, d, 1, Math.max(cam.len * 0.002, sepKm * 0.15), 0);
+    });
+    if (dRod > 0) avance.push({ type: 'Feature', properties: { id: ESC.id, color },
+      geometry: { type: 'LineString', coordinates: hasta(cam, Math.min(dRod, cam.len)) } });
+  }
+  return avance;
 }
 
 function moverTrafico(t, k) {
-  const cam = CAM[ESC.id], tt = t - ESC.t0 - CORTE_S;          // el tránsito arranca después del corte de cinta
-  const e = Math.max(cam.len * 0.002, 12 * k * mPorPx(cam.c[0][1]) / 1000);
-  ESC.vehiculos.forEach(v => {
-    let f = tt / v.periodo - v.fase;
-    if (tt < 0 || f < 0) { v.inner.style.opacity = 0; return; }
-    f %= 1;
-    const d = f * cam.len;
-    v.inner.style.opacity = Math.min(1, Math.min(f, 1 - f) / 0.04);   // aparecen y desaparecen en los extremos
-    orientar(v, cam, d, 1, e, 0);                             // sobre el eje del tramo
-  });
+  const tt = t - ESC.t0 - CORTE_S;                             // el tránsito arranca después del corte de cinta
+  for (const { cam, veh } of ESC.grupos) {
+    const e = Math.max(cam.len * 0.002, 12 * k * mPorPx(cam.c[0][1]) / 1000);
+    veh.forEach(v => {
+      let f = tt / v.periodo - v.fase;
+      if (tt < 0 || f < 0) { v.inner.style.opacity = 0; return; }
+      f %= 1;
+      v.inner.style.opacity = Math.min(1, Math.min(f, 1 - f) / 0.04);   // aparecen y desaparecen en los extremos
+      orientar(v, cam, f * cam.len, 1, e, 0);                 // sobre el eje del tramo
+    });
+  }
 }
 
 function cuadro(ahora) {
@@ -1248,9 +1292,9 @@ function cuadro(ahora) {
     if (map.isMoving()) return;
     crearEscena(sel);
   }
-  if (!CAM[sel].len) return;
+  if (!largoObra(sel)) return;
   const k = Math.max(0.55, Math.min(1.15, 0.55 + (map.getZoom() - 4) * 0.11));
-  [...ESC.partes, ...ESC.vehiculos].forEach(m => m.el.style.setProperty('--k', k));
+  marcadores().forEach(m => m.el.style.setProperty('--k', k));
   if (ESC.tipo === 'ejecucion') {
     const avance = moverTren(t, k);
     if (ahora - ultimoAvance > 60) { ultimoAvance = ahora; pavimento(avance); }   // ~16 veces por segundo
@@ -1277,7 +1321,7 @@ function marcar(id) {
 map.on('mousemove', 'o-hit', e => {
   const p = e.features[0].properties;
   marcar(p.id); map.getCanvas().style.cursor = 'pointer';
-  tip.innerHTML = `<b>${esc(p.obra)}</b><br>RN ${esc(p.ruta)} · ${num(p.km)} km · ` +
+  tip.innerHTML = `<b>${esc(p.obra)}</b><br>RN ${esc(p.ruta)}${p.n_tramos > 1 ? ` (${p.n_tramos} tramos)` : ''} · ${num(p.km)} km · ` +
     `<span style="color:${p.color};font-weight:700">${esc(p.estado)}</span>` +
     (p.avance == null ? '' : ` · ${num(p.avance, 1)} %`);
   tip.style.left = (e.point.x + 14) + 'px'; tip.style.top = (e.point.y + 12) + 'px'; tip.style.display = 'block';
@@ -1287,7 +1331,7 @@ map.on('click', 'o-hit', e => elegir(e.features[0].properties.id));
 
 function caja(ids) {
   let c = null;
-  for (const id of ids) for (const [x, y] of CAM[id]?.c || []) {
+  for (const id of ids) for (const k of CAM[id] || []) for (const [x, y] of k.c) {
     if (!c) c = [x, y, x, y]; else { c[0] = Math.min(c[0], x); c[1] = Math.min(c[1], y); c[2] = Math.max(c[2], x); c[3] = Math.max(c[3], y); }
   }
   return c && [[c[0], c[1]], [c[2], c[3]]];
@@ -1351,7 +1395,7 @@ function lista() {
     h += `<div class="tarjeta" data-id="${p.id}" style="--c:${p.color}">
       <div class="mini" style="${ult ? `background-image:url('${esc(ult.thumb)}')` : ''}">${ult ? '' : ICONO[p.tipo] || ICONO.otro}</div>
       <div style="flex:1;min-width:0"><div class="t">${esc(p.obra)}</div>
-        <div class="m">RN ${esc(p.ruta_txt || p.ruta)} · ${num(p.km)} km · <b style="color:${p.color}">${esc(p.estado)}</b></div>
+        <div class="m">RN ${esc(p.ruta_txt || p.ruta)} · ${num(p.km)} km${p.n_tramos > 1 ? ` · ${p.n_tramos} tramos` : ''} · <b style="color:${p.color}">${esc(p.estado)}</b></div>
         <div class="m">${p.avance == null ? 'Avance s/d' : 'Avance ' + num(p.avance, 1) + ' %'} · 🖼 ${p.n_docs}${p.ultima ? ' · últ. ' + fechaCorta(p.ultima) : ''}</div>
         <div class="mini-barra"><i style="width:${Math.max(0, Math.min(100, p.avance || 0))}%;background:${p.color}"></i></div></div></div>`;
   }
@@ -1370,7 +1414,8 @@ function detalle(id) {
   $('volver').innerHTML = '<button class="btn" id="b-volver" title="Volver a la lista">‹</button>';
   $('b-volver').onclick = () => { elegir(null); vistaInicial(); };
   $('panel-tit').textContent = `ID SIGO ${id}`;
-  const fin = finObra(p);
+  const fin = finObra(p), tramos = D.tramos[id] || [], varios = tramos.length > 1;
+  const rectas = tramos.filter(t => t.trazado === 'recta').map(t => 'RN ' + (t.ruta_txt || t.ruta));
   let h = `<div><span class="chip" style="background:${p.color};color:#111">${esc(p.estado || 'Sin estado')}</span>
              <span class="chip">RN ${esc(p.ruta_txt || p.ruta)}</span></div>
     <div class="det-titulo">${esc(p.obra)}</div>
@@ -1383,11 +1428,25 @@ function detalle(id) {
     </div>
     <table class="datos">${datoFila('Distrito', esc(p.distrito))}${datoFila('ID SIGO', esc(id))}
       ${datoFila('Ruta', esc(p.ruta_txt || p.ruta))}${datoFila('Obra', esc(p.obra))}
-      ${datoFila('Tramo', esc(p.tramo))}${datoFila('Sección', esc(p.seccion))}
+      ${varios ? '' : datoFila('Tramo', esc(p.tramo)) + datoFila('Sección', esc(p.seccion))}
       ${datoFila('Estado', p.estado ? `<span class="punto" style="background:${p.color}"></span>${esc(p.estado)}` : '')}
-      ${p.trazado === 'recta' ? datoFila('Trazado', 'línea recta (la ruta no está en la red)') : ''}</table>
+      ${rectas.length ? datoFila('Trazado', `línea recta en ${esc(rectas.join(', '))} (la ruta no está en la red)`) : ''}</table>
+    ${varios ? `<div class="tl-tit"><b>Tramos</b><span>${tramos.length} tramos · tocá uno para verlo</span></div>
+      <div class="tramos">${tramos.map((t, k) => `<div class="tramo-it" data-k="${k}" style="--c:${p.color}">
+        <div class="tramo-cab"><span class="chip">RN ${esc(t.ruta_txt || t.ruta)}</span>${t.km == null ? '' : `<span class="tramo-km">${num(t.km, 2)} km</span>`}</div>
+        ${t.tramo ? `<div class="tramo-t">${esc(t.tramo)}</div>` : ''}${t.seccion ? `<div class="tramo-s">${esc(t.seccion)}</div>` : ''}</div>`).join('')}</div>` : ''}
     <div id="avance-img"></div>`;
   $('cuerpo').innerHTML = h;
+  document.querySelectorAll('.tramo-it').forEach(el => {       // encuadrar un tramo
+    const cam = CAM[id][+el.dataset.k];
+    el.onclick = () => {
+      document.querySelectorAll('.tramo-it').forEach(x => x.classList.toggle('on', x === el));
+      if (!cam) return;
+      const xs = cam.c.map(c => c[0]), ys = cam.c.map(c => c[1]);
+      map.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]],
+                    { padding: pad(), maxZoom: 12, duration: 1200, essential: true });
+    };
+  });
   llenarAnillo(p.color);
   lineaTiempo(id, p, docs);
 }
@@ -1587,14 +1646,15 @@ def componente_visor(D, firma):
         caja = O.total_bounds
         extremos = []
         for _, r in O.iterrows():
-            c = D['caminos'][int(r['id'])]
-            for xy in (c[0], c[-1]):
-                extremos.append({'type': 'Feature', 'properties': {'id': int(r['id']), 'color': r['color']},
-                                 'geometry': {'type': 'Point', 'coordinates': xy}})
+            for c in D['caminos'][int(r['id'])]:          # inicio y fin de cada tramo
+                for xy in (c[0], c[-1]):
+                    extremos.append({'type': 'Feature', 'properties': {'id': int(r['id']), 'color': r['color']},
+                                     'geometry': {'type': 'Point', 'coordinates': xy}})
         props = [c for c in O.columns if c != 'geometry']
         datos = {
             'obras': json.loads(O[props + ['geometry']].to_json(drop_id=True)),
-            'caminos': {str(k): v for k, v in D['caminos'].items()},
+            'caminos': {str(k): v for k, v in D['caminos'].items()},     # id -> [coordenadas de cada tramo]
+            'tramos': {str(k): v for k, v in D['tramos'].items()},       # id -> [ruta, tramo, sección, km de cada tramo]
             'extremos': {'type': 'FeatureCollection', 'features': extremos},
             'media': {str(i): D['docs'].get(i, []) for i in O['id']},
             'red': json.loads(D['red'].to_json(drop_id=True)) if D['red'] is not None else None,
