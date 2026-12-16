@@ -101,6 +101,9 @@ FONDO_INICIAL = 'satelite'          # 'satelite' · 'oscuro' · 'claro'
 # Vista al abrir: caja [[oeste, sur], [este, norte]] en grados. Centrada en Córdoba, con las provincias
 # vecinas y sin países limítrofes. None = encuadrar todas las obras.
 VISTA_INICIAL = [[-68.8, -33.6], [-59.4, -29.2]]
+# Tramos en RUTA PROVINCIAL: (ID de la obra, ruta). Se muestran como "RP" en vez de "RN" y, como no están
+# en la capa de la Red Vial Nacional, se dibujan en línea recta entre sus coordenadas (sin aviso).
+RUTAS_PROVINCIALES = {(4383, '307')}
 
 DIST_MAX_SNAP_M = 2000   # aviso si una coordenada queda a más de esto de la ruta
 PUENTE_HUECOS_M = 300    # une cortes de la red de hasta esta distancia
@@ -425,15 +428,20 @@ def procesar(path_shp, path_base, path_prov, firma):
         lineas, info = [], []
         for _, tr in g.iterrows():
             ruta = norm_ruta(tr['ruta'])
-            etq = f'Obra {i} · RN {ruta}' + (f' (tramo {int(tr["orden"])} de {len(g)})' if len(g) > 1 else '')
+            provincial = (i, ruta) in RUTAS_PROVINCIALES
+            sigla = 'RP' if provincial else 'RN'
+            etq = f'Obra {i} · {sigla} {ruta}' + (f' (tramo {int(tr["orden"])} de {len(g)})' if len(g) > 1 else '')
             if any(vacio(tr[c]) for c in ('lat_ini', 'lon_ini', 'lat_fin', 'lon_fin')):
                 log.append(f'✗ {etq}: faltan coordenadas; no se dibuja.')
                 continue
-            geom, origen = trazar({**tr.to_dict(), '_ruta': ruta}, etq)
+            if provincial:       # no está en la Red Vial Nacional: línea recta entre inicio y fin
+                geom, origen = LineString([(tr['lon_ini'], tr['lat_ini']), (tr['lon_fin'], tr['lat_fin'])]), 'provincial'
+            else:
+                geom, origen = trazar({**tr.to_dict(), '_ruta': ruta}, etq)
+                rutas_obras.add(ruta)
             geom = solo_lineas(geom) or geom
             lineas += [geom] if geom.geom_type == 'LineString' else list(getattr(geom, 'geoms', []))
-            rutas_obras.add(ruta)
-            info.append({'ruta': ruta, 'ruta_txt': txt(tr['ruta']), 'tramo': txt(tr['tramo']),
+            info.append({'ruta': ruta, 'ruta_txt': txt(tr['ruta']), 'sigla': sigla, 'tramo': txt(tr['tramo']),
                          'seccion': txt(tr['seccion']), 'km': None if vacio(tr['km']) else float(tr['km']),
                          'trazado': origen, 'coords': camino(geom)})
         if not info:
@@ -449,6 +457,9 @@ def procesar(path_shp, path_base, path_prov, firma):
             'obra': txt(f['obra']),
             'ruta': ' / '.join(dict.fromkeys(t['ruta'] for t in info)),
             'ruta_txt': ' / '.join(dict.fromkeys(t['ruta_txt'] or t['ruta'] for t in info)),
+            # 'RN 38 / 79', 'RP 307', 'RN 38 / RP 307'
+            'ruta_etq': ' / '.join(sig + ' ' + ' / '.join(dict.fromkeys(t['ruta_txt'] or t['ruta'] for t in info if t['sigla'] == sig))
+                                   for sig in dict.fromkeys(t['sigla'] for t in info)),
             'n_tramos': len(info),
             'distrito': txt(f['distrito_nombre']),
             'tramo': txt(f['tramo']), 'seccion': txt(f['seccion']),
@@ -618,8 +629,8 @@ PLANTILLA = r"""<!doctype html>
   .lb-x { position:absolute; top:16px; right:20px; font-size:28px; }
   .lb-flecha { position:absolute; top:50%; transform:translateY(-50%); font-size:30px; padding:10px 16px; }
   .lb-ant { left:18px; } .lb-sig { right:18px; }
-  .lb-pie { position:absolute; bottom:18px; left:0; right:0; text-align:center; color:var(--tenue); font-size:13px; }
-  .lb-pie a { color:#9cc8ff; margin-left:10px; }
+  .lb-pie { position:absolute; bottom:18px; left:50%; transform:translateX(-50%); padding:5px 14px; border-radius:20px;
+            background:rgba(5,8,13,.6); color:var(--texto); font-size:13px; text-align:center; white-space:nowrap; }
 
   .tip { position:absolute; z-index:4; pointer-events:none; display:none; padding:6px 10px; font-size:12.5px;
          background:rgba(10,16,28,.92); border:1px solid var(--borde); border-radius:8px; max-width:320px; }
@@ -1321,7 +1332,7 @@ function marcar(id) {
 map.on('mousemove', 'o-hit', e => {
   const p = e.features[0].properties;
   marcar(p.id); map.getCanvas().style.cursor = 'pointer';
-  tip.innerHTML = `<b>${esc(p.obra)}</b><br>RN ${esc(p.ruta)}${p.n_tramos > 1 ? ` (${p.n_tramos} tramos)` : ''} · ${num(p.km)} km · ` +
+  tip.innerHTML = `<b>${esc(p.obra)}</b><br>${esc(p.ruta_etq)}${p.n_tramos > 1 ? ` (${p.n_tramos} tramos)` : ''} · ${num(p.km)} km · ` +
     `<span style="color:${p.color};font-weight:700">${esc(p.estado)}</span>` +
     (p.avance == null ? '' : ` · ${num(p.avance, 1)} %`);
   tip.style.left = (e.point.x + 14) + 'px'; tip.style.top = (e.point.y + 12) + 'px'; tip.style.display = 'block';
@@ -1395,7 +1406,7 @@ function lista() {
     h += `<div class="tarjeta" data-id="${p.id}" style="--c:${p.color}">
       <div class="mini" style="${ult ? `background-image:url('${esc(ult.thumb)}')` : ''}">${ult ? '' : ICONO[p.tipo] || ICONO.otro}</div>
       <div style="flex:1;min-width:0"><div class="t">${esc(p.obra)}</div>
-        <div class="m">RN ${esc(p.ruta_txt || p.ruta)} · ${num(p.km)} km${p.n_tramos > 1 ? ` · ${p.n_tramos} tramos` : ''} · <b style="color:${p.color}">${esc(p.estado)}</b></div>
+        <div class="m">${esc(p.ruta_etq)} · ${num(p.km)} km${p.n_tramos > 1 ? ` · ${p.n_tramos} tramos` : ''} · <b style="color:${p.color}">${esc(p.estado)}</b></div>
         <div class="m">${p.avance == null ? 'Avance s/d' : 'Avance ' + num(p.avance, 1) + ' %'} · 🖼 ${p.n_docs}${p.ultima ? ' · últ. ' + fechaCorta(p.ultima) : ''}</div>
         <div class="mini-barra"><i style="width:${Math.max(0, Math.min(100, p.avance || 0))}%;background:${p.color}"></i></div></div></div>`;
   }
@@ -1415,9 +1426,9 @@ function detalle(id) {
   $('b-volver').onclick = () => { elegir(null); vistaInicial(); };
   $('panel-tit').textContent = `ID SIGO ${id}`;
   const fin = finObra(p), tramos = D.tramos[id] || [], varios = tramos.length > 1;
-  const rectas = tramos.filter(t => t.trazado === 'recta').map(t => 'RN ' + (t.ruta_txt || t.ruta));
+  const rectas = tramos.filter(t => t.trazado === 'recta').map(t => t.sigla + ' ' + (t.ruta_txt || t.ruta));
   let h = `<div><span class="chip" style="background:${p.color};color:#111">${esc(p.estado || 'Sin estado')}</span>
-             <span class="chip">RN ${esc(p.ruta_txt || p.ruta)}</span></div>
+             <span class="chip">${esc(p.ruta_etq)}</span></div>
     <div class="det-titulo">${esc(p.obra)}</div>
     <div class="resumen-obra">
       <div class="anillo"><div class="rot">% de avance</div>${anillo(p.avance, p.color)}</div>
@@ -1427,13 +1438,13 @@ function detalle(id) {
       </div>
     </div>
     <table class="datos">${datoFila('Distrito', esc(p.distrito))}${datoFila('ID SIGO', esc(id))}
-      ${datoFila('Ruta', esc(p.ruta_txt || p.ruta))}${datoFila('Obra', esc(p.obra))}
+      ${datoFila('Ruta', esc(p.ruta_etq))}${datoFila('Obra', esc(p.obra))}
       ${varios ? '' : datoFila('Tramo', esc(p.tramo)) + datoFila('Sección', esc(p.seccion))}
       ${datoFila('Estado', p.estado ? `<span class="punto" style="background:${p.color}"></span>${esc(p.estado)}` : '')}
       ${rectas.length ? datoFila('Trazado', `línea recta en ${esc(rectas.join(', '))} (la ruta no está en la red)`) : ''}</table>
     ${varios ? `<div class="tl-tit"><b>Tramos</b><span>${tramos.length} tramos · tocá uno para verlo</span></div>
       <div class="tramos">${tramos.map((t, k) => `<div class="tramo-it" data-k="${k}" style="--c:${p.color}">
-        <div class="tramo-cab"><span class="chip">RN ${esc(t.ruta_txt || t.ruta)}</span>${t.km == null ? '' : `<span class="tramo-km">${num(t.km, 2)} km</span>`}</div>
+        <div class="tramo-cab"><span class="chip">${esc(t.sigla + ' ' + (t.ruta_txt || t.ruta))}</span>${t.km == null ? '' : `<span class="tramo-km">${num(t.km, 2)} km</span>`}</div>
         ${t.tramo ? `<div class="tramo-t">${esc(t.tramo)}</div>` : ''}${t.seccion ? `<div class="tramo-s">${esc(t.seccion)}</div>` : ''}</div>`).join('')}</div>` : ''}
     <div id="avance-img"></div>`;
   $('cuerpo').innerHTML = h;
@@ -1555,8 +1566,7 @@ function mostrar() {
   $('lb-medio').innerHTML = it.embed
     ? `<iframe src="${esc(it.embed)}" allow="autoplay; fullscreen" allowfullscreen></iframe>`
     : `<img src="${esc(it.full)}" alt="" onerror="this.outerHTML='<div class=&quot;falla&quot; style=&quot;position:static&quot;>No se pudo mostrar. ¿Está compartida como &quot;Cualquier persona con el enlace&quot;?</div>'">`;
-  $('lb-pie').innerHTML = `<b>${esc(fechaLarga(it.fecha) || 'Sin fecha')}</b> · ${i + 1} de ${items.length}` +
-    (it.link ? `<a href="${esc(it.link)}" target="_blank">Abrir en Drive ↗</a>` : '');
+  $('lb-pie').innerHTML = `<b>${esc(fechaLarga(it.fecha) || 'Sin fecha')}</b> · ${i + 1} de ${items.length}`;
   $('lb-ant').style.visibility = $('lb-sig').style.visibility = items.length > 1 ? 'visible' : 'hidden';
   if (TL && TL.id === sel) {                            // la barra temporal acompaña lo que se está viendo
     const g = TL.grupos.findIndex(gr => gr.items.some(x => x.i === i));
