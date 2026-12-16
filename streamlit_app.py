@@ -1167,6 +1167,20 @@ function resaltar() {
 }
 
 map.on('style.load', () => { capas(); });
+
+// Vista inicial: dentro de Streamlit el visor arranca en un cuadro chico y después pasa a pantalla completa.
+// Por eso se vuelve a encuadrar cada vez que cambia el tamaño, hasta que el usuario mueve el mapa o elige una obra.
+let vistaTocada = false;
+function encuadreInicial() {
+  if (vistaTocada) return;
+  const c = map.getContainer();
+  if (c.clientWidth < 400 || c.clientHeight < 300) return;        // todavía no tiene su tamaño final
+  map.fitBounds(D.vistaInicial || D.limites, { padding: pad(), duration: 0 });
+}
+map.on('load', encuadreInicial);
+map.on('resize', encuadreInicial);
+try { new ResizeObserver(() => map.resize()).observe(map.getContainer()); } catch (e) { /* navegador viejo */ }
+for (const ev of ['dragstart', 'zoomstart', 'rotatestart']) map.on(ev, e => { if (e.originalEvent) vistaTocada = true; });
 let vigilancia = null;
 function cambiarFondo(f) {
   fondo = f;
@@ -1543,6 +1557,7 @@ function irA(g) {
 }
 
 function elegir(id) {
+  if (id != null) vistaTocada = true;
   if (id !== sel) quitarEscena();
   sel = id;
   resaltar();
@@ -1623,6 +1638,7 @@ function cabecera() {
   $('sub').textContent = `${n} · ${num(km)} km`;
 }
 function filtrar() {
+  vistaTocada = true;
   opciones();
   VISIBLES = OBRAS.filter(f => pasa(f.properties));
   filtroMapa();
