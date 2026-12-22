@@ -1,6 +1,7 @@
 streamlit>=1.45
 geopandas>=1.0
 pyogrio
+pyproj
 shapely>=2.0
 pandas
 numpy

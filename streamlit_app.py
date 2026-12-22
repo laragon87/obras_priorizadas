@@ -1,3 +1,6 @@
+import os as _os
+_os.environ['TABLERO_CARPETA'] = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'datos')
+
 # =============================================================================
 #  Visor "Obras priorizadas" · Red Vial Nacional — Streamlit
 #
@@ -12,8 +15,12 @@
 #           Panel flotante: lista de obras y, al elegir una, sus datos, el anillo de avance físico
 #           y las imágenes de avance con una barra temporal para recorrerlas por fecha.
 #
-#  Datos:   obras_priorizadas.gpkg en MyDrive/OBRAS_PRIORIZADAS/NUEVO (lo genera generar_base_obras.ipynb
-#           a partir de DISTRITOS, OBRAS_LEANDRO y documentos).
+#           Dos pestañas: "Obras Priorizadas" y "Obras por Convenios". Cada una muestra sólo sus obras.
+#           En convenios, las filas con el mismo ID_OBRA son una sola obra con varios tramos (o puntos), y la
+#           ficha tiene una lupa que abre el PDF si hay enlace.
+#
+#  Datos:   obras_version_final.gpkg en MyDrive/OBRAS_PRIORIZADAS/VERSION_FINAL (celda 2), que sale de
+#           DISTRITOS, OBRAS_LEANDRO, OBRAS_CONVENIOS y documentos.
 #           Red vial, provincias y video en MyDrive/TRAMOS_PRIORIZADOS u OBRAS_PRIORIZADAS (como antes).
 # =============================================================================
 import glob
@@ -34,8 +41,9 @@ import shapely
 import streamlit as st
 import streamlit.components.v1 as components
 from scipy.spatial import cKDTree
-from shapely.geometry import LineString, MultiLineString, Point
+from shapely.geometry import GeometryCollection, LineString, MultiLineString, Point
 from shapely.ops import linemerge
+from pyproj import Geod
 
 st.set_page_config(page_title='Obras priorizadas', page_icon='🚧', layout='wide',
                    initial_sidebar_state='collapsed')
@@ -48,13 +56,10 @@ st.set_page_config(page_title='Obras priorizadas', page_icon='🚧', layout='wid
 MYDRIVE = '/content/drive/MyDrive'
 CARPETAS = [c for c in [os.environ.get('TABLERO_CARPETA'),
                         f'{MYDRIVE}/TRAMOS_PRIORIZADOS',
-                        f'{MYDRIVE}/OBRAS_PRIORIZADAS',
-                        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datos')] if c]
-# La base nueva (DISTRITOS + OBRAS_LEANDRO + documentos) está en NUEVO. Se busca sólo ahí (y en datos/ del
-# repo, para Streamlit Cloud), para no tomar por error la base vieja de OBRAS_PRIORIZADAS.
+                        f'{MYDRIVE}/OBRAS_PRIORIZADAS'] if c]
+# La base está en VERSION_FINAL y se busca sólo ahí, para no mezclarla con las anteriores.
 CARPETAS_BASE = [c for c in [os.environ.get('TABLERO_CARPETA'),
-                             f'{MYDRIVE}/OBRAS_PRIORIZADAS/NUEVO',
-                             os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datos')] if c]
+                             f'{MYDRIVE}/OBRAS_PRIORIZADAS/VERSION_FINAL'] if c]
 
 
 def buscar(nombre, patron=None, carpetas=None):
@@ -70,7 +75,7 @@ def buscar(nombre, patron=None, carpetas=None):
     return None
 
 
-PATH_BASE       = buscar('obras_priorizadas.gpkg', carpetas=CARPETAS_BASE)
+PATH_BASE       = buscar('obras_version_final.gpkg', carpetas=CARPETAS_BASE)
 PATH_SHP        = buscar('rutasjson_selLine.shp', '*.shp')
 PATH_PROVINCIAS = buscar('provincias_ign.geojson')
 PATH_VIDEO      = buscar('VIDEO_OBRAS.mp4', '*.mp4')
@@ -81,6 +86,7 @@ INTRO_PAUSA_S   = 0.6     # segundos en el último cuadro antes de entrar
 # -----------------------------------------------------------------------------
 SENTIDO = 'A'              # sentido de la red del shp que se usa para trazar
 TITULO = 'OBRAS PRIORIZADAS · RED VIAL NACIONAL'
+TITULO_CONVENIOS = 'OBRAS POR CONVENIO · RED VIAL NACIONAL'
 
 # Color de cada obra según su ESTADO: (clave que se busca en el texto, leyenda, color principal, tono claro).
 # El color principal pinta el vector, el halo, los extremos y el anillo de avance; el tono claro, el flujo animado.
@@ -89,7 +95,12 @@ COLORES_ESTADO = [
     ('EJECUC',    'En ejecución',  '#f97316', '#fed7aa'),   # naranjas
     ('LICITAC',   'En licitación', '#38bdf8', '#bae6fd'),   # celestes
     ('NEUTRALIZ', 'Neutralizada',  '#ef4444', '#fecaca'),   # rojos
+    # Estados que sólo aparecen en convenios
+    ('PENDIENTE', 'Pendiente de inicio',    '#a78bfa', '#ddd6fe'),   # violetas
+    ('APROBAC',   'En aprobación proyecto', '#f472b6', '#fbcfe8'),   # rosas
+    ('NO ADJUD',  'No adjudicada',          '#a8a29e', '#e7e5e4'),   # grises
 ]
+ESTADOS_PRIORIZADAS = 4      # los primeros de la lista van siempre en la leyenda de obras priorizadas
 COLOR_OTRO_ESTADO = ('Otro estado', '#94a3b8', '#e2e8f0')   # gris, para estados que no estén arriba
 # Animación de la obra elegida según su estado (ver ESCENA en el visor)
 TIPO_ESTADO = {'FINALIZ': 'finalizada', 'EJECUC': 'ejecucion', 'LICITAC': 'licitacion', 'NEUTRALIZ': 'neutralizada'}
@@ -107,6 +118,7 @@ RUTAS_PROVINCIALES = {(4383, '307')}
 
 DIST_MAX_SNAP_M = 2000   # aviso si una coordenada queda a más de esto de la ruta
 PUENTE_HUECOS_M = 300    # une cortes de la red de hasta esta distancia
+ID_CONVENIO_BASE = 10_000_000   # se suma al ID de los convenios para que no choque con un ID SIGO
 
 
 # -----------------------------------------------------------------------------
@@ -137,14 +149,14 @@ def norm_texto(txt):
 
 
 def norm_ruta(val):
-    """9, 9.0, '0009', 'RN 9' -> '9'   |  '40A' -> '40A'  |  'A017' -> 'A017'."""
+    """9, 9.0, '0009', 'RN 9' -> '9'   |  '40A' -> '40A'  |  'A005', 'A-05', 'A5' -> 'A5'."""
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return ''
     if isinstance(val, (int, float, np.integer, np.floating)) and float(val).is_integer():
         return str(int(val))
     s = re.sub(r'[^A-Z0-9]', '', sin_tildes(val).upper())
     s = re.sub(r'^(RN|RUTA|R)(?=\d)', '', s)
-    return s.lstrip('0') or '0'
+    return re.sub(r'^([A-Z])0+(?=\d)', r'\1', s.lstrip('0')) or '0'
 
 
 def buscar_columna(df, nombre):
@@ -323,14 +335,21 @@ def procesar(path_shp, path_base, path_prov, firma):
         })
     except Exception as e:  # noqa: BLE001
         if 'no such table' in str(e) or 'no such column' in str(e):
-            raise ValueError(f'{path_base} es de la versión anterior (fotos/videos). Generá la base nueva con '
-                             'generar_base_obras a partir de DISTRITOS, OBRAS_LEANDRO y documentos.') from e
+            raise ValueError(f'{path_base} es de una versión anterior. Volvé a ejecutar la celda 2 '
+                             '(Base de datos).') from e
         raise
     try:        # cada obra tiene uno o más tramos (varias filas con el mismo ID en OBRAS_LEANDRO)
         T = leer_sqlite(path_base, {'t': 'SELECT * FROM tramo ORDER BY id_obra, orden'})['t']
     except Exception:  # noqa: BLE001  (base anterior, sin tabla tramo: un tramo por obra)
         T = B['obra'][['id_obra', 'ruta', 'tramo', 'seccion', 'km', 'lat_ini', 'lon_ini', 'lat_fin', 'lon_fin']].copy()
         T['orden'] = 1
+    try:        # obras de convenios (tabla convenio de la base de prueba)
+        C = leer_sqlite(path_base, {'c': 'SELECT c.*, d.nombre AS distrito_nombre FROM convenio c '
+                                         'LEFT JOIN distrito d ON d.id_distrito = c.id_distrito '
+                                         'ORDER BY c.id_convenio, c.orden'})['c']
+    except Exception as e:  # noqa: BLE001
+        log.append(f'⚠ No se pudieron leer los convenios: {e}')
+        C = pd.DataFrame()
     meta = dict(zip(B['meta']['clave'], B['meta']['valor']))
     log.append(f"Base generada {meta.get('generado', '?')}: {meta.get('errores', '?')} errores y "
                f"{meta.get('avisos', '?')} avisos en el control de calidad")
@@ -451,6 +470,7 @@ def procesar(path_shp, path_base, path_prov, firma):
         tramos_info[i] = info
         filas.append({
             'id': i,                                            # ID SIGO (OBRAS_LEANDRO.ID)
+            'grupo': 'priorizadas', 'id_vis': i, 'convenio': '', 'tipo_obra': '', 'tipo_convenio': '', 'doc_embed': '', 'doc_link': '',
             'obra': txt(f['obra']),
             'ruta': ' / '.join(dict.fromkeys(t['ruta'] for t in info)),
             'ruta_txt': ' / '.join(dict.fromkeys(t['ruta_txt'] or t['ruta'] for t in info)),
@@ -469,13 +489,71 @@ def procesar(path_shp, path_base, path_prov, firma):
             'trazado': 'recta' if any(t['trazado'] == 'recta' for t in info) else 'red',
             'geometry': lineas[0] if len(lineas) == 1 else MultiLineString(lineas),
         })
+    n_prior = len(filas)
+
+    # ---- Obras por convenio: las filas con el mismo ID son una obra con varios tramos o puntos ----
+    geod = Geod(ellps='WGS84')
+    for n, g in (C.groupby('id_convenio') if len(C) else []):
+        n = int(n)
+        i = ID_CONVENIO_BASE + n
+        f = g.iloc[0]
+        geoms, info, cams = [], [], []
+        for _, tr in g.iterrows():
+            ruta, ruta_txt = norm_ruta(tr['ruta']), txt(tr['ruta'])
+            etq = f'Convenio {n} · RN {ruta_txt}'
+            t = {'ruta': ruta, 'ruta_txt': ruta_txt, 'sigla': 'RN', 'tramo': txt(tr['tramo']), 'seccion': '',
+                 'km': None, 'puntual': bool(tr['puntual']), 'trazado': 'red',
+                 'prog_ini': None if vacio(tr['prog_ini']) else float(tr['prog_ini']),
+                 'prog_fin': None if vacio(tr['prog_fin']) else float(tr['prog_fin'])}
+            if t['puntual']:                               # sin coordenada final: un punto
+                geoms.append(Point(tr['lon_ini'], tr['lat_ini']))
+                cams.append([[round(tr['lon_ini'], 6), round(tr['lat_ini'], 6)]])
+            else:
+                geom, t['trazado'] = trazar({**tr.to_dict(), '_ruta': ruta}, etq)
+                geom = solo_lineas(geom) or geom
+                if t['prog_ini'] is not None and t['prog_fin'] is not None:      # control, queda en ver_log()
+                    medida, entre = geod.geometry_length(geom) / 1000, abs(t['prog_fin'] - t['prog_ini'])
+                    if abs(medida - entre) > entre * 0.2 + 2:
+                        log.append(f'⚠ {etq}: el trazado mide {medida:.1f} km y entre progresivas hay {entre:.1f} km.')
+                geoms += [geom] if geom.geom_type == 'LineString' else list(geom.geoms)
+                cams.append(camino(geom))
+            rutas_obras.add(ruta)
+            info.append(t)
+        estado_ley, color, claro, tipo = color_estado(f['estado'])
+        enlace = next((txt(e) for e in g['enlace'] if txt(e)), '')
+        did = drive_id(enlace)
+        etq_rutas = 'RN ' + ' / '.join(dict.fromkeys(t['ruta_txt'] for t in info))
+        # Título: el tipo de obra o, si es genérico ("Obra", "TFO"), el tramo
+        obra, tramo = txt(f['obra']), txt(f['tramo'])
+        titulo = obra
+        if norm_texto(obra) in ('', 'obra', 'tfo'):
+            titulo = tramo if norm_texto(tramo) not in ('', 'sin datos') else f'{obra or "Obra"} · {etq_rutas}'
+        caminos[i], tramos_info[i] = cams, info
+        if all(x.geom_type == 'Point' for x in geoms):
+            geometria = geoms[0] if len(geoms) == 1 else GeometryCollection(geoms)     # MultiPoint se dibujaría unido por una línea
+        elif any(x.geom_type == 'Point' for x in geoms):
+            geometria = GeometryCollection(geoms)
+        else:
+            geometria = geoms[0] if len(geoms) == 1 else MultiLineString(geoms)
+        filas.append({
+            'id': i, 'grupo': 'convenios', 'id_vis': n, 'convenio': txt(f['ultimo_convenio']),
+            'tipo_obra': obra, 'tipo_convenio': txt(f['tipo_convenio']),
+            'doc_embed': f'https://drive.google.com/file/d/{did}/preview' if did else enlace, 'doc_link': enlace,
+            'obra': titulo, 'ruta': info[0]['ruta'], 'ruta_txt': info[0]['ruta_txt'], 'ruta_etq': etq_rutas, 'n_tramos': len(info),
+            'distrito': ' / '.join(dict.fromkeys(txt(d) for d in g['distrito_nombre'] if txt(d))),
+            'tramo': tramo, 'seccion': '', 'km': None,
+            'estado': txt(f['estado']).upper(), 'estado_ley': estado_ley, 'tipo': tipo, 'color': color, 'color_claro': claro,
+            'avance': None, 'fecha_fin': '', 'fecha_fin_txt': '', 'n_docs': 0, 'ultima': '',
+            'trazado': 'recta' if any(t['trazado'] == 'recta' for t in info) else 'red', 'geometry': geometria,
+        })
+    log.append(f'Convenios: dibujadas {len(filas) - n_prior} obras ({len(C)} tramos o puntos)')
     O = gpd.GeoDataFrame(filas, geometry='geometry', crs=4326)
     if O.empty:
         raise ValueError('Ninguna obra tiene coordenadas para dibujar.')
-    log.append(f'Dibujadas {len(O)} de {len(B["obra"])} obras ({sum(map(len, caminos.values()))} tramos) · '
+    log.append(f'Priorizadas: dibujadas {n_prior} de {len(B["obra"])} obras · '
                f'{sum(map(len, docs.values()))} imágenes/videos')
 
-    # Leyenda: los 4 estados siempre, y "otro" sólo si aparece alguno fuera de la lista
+    # Leyenda: cada pestaña muestra los suyos (ver leyenda() en el visor); "otro", sólo si aparece
     estados = [[ley, c] for _, ley, c, _ in COLORES_ESTADO]
     if (O['estado_ley'] == COLOR_OTRO_ESTADO[0]).any():
         estados.append(list(COLOR_OTRO_ESTADO[:2]))
@@ -537,6 +615,23 @@ PLANTILLA = r"""<!doctype html>
   .panel-cab b { flex:1; font-size:15px; }
   .panel-cuerpo { flex:1; overflow-y:auto; padding:12px 14px 16px; }
   .panel-cuerpo::-webkit-scrollbar { width:8px; } .panel-cuerpo::-webkit-scrollbar-thumb { background:rgba(255,255,255,.18); border-radius:4px; }
+  /* Pestañas Priorizadas / Convenios */
+  .pest { flex:1; padding:7px 6px; border-radius:9px; border:1px solid var(--borde); background:rgba(255,255,255,.05);
+          color:var(--tenue); font:700 13px system-ui,sans-serif; white-space:nowrap; cursor:pointer; transition:background .15s, color .15s; }
+  .pest:hover { background:rgba(255,255,255,.11); color:var(--texto); }
+  .pest.on { background:rgba(255,255,255,.2); border-color:rgba(255,255,255,.34); color:#fff; }
+  .pest:focus-visible, .lupa-doc:focus-visible { outline:2px solid #fff; outline-offset:2px; }
+  .panel-sub { display:none; align-items:center; gap:8px; padding:8px 14px; border-bottom:1px solid var(--borde); }
+  body.en-detalle .panel-sub { display:flex; } body.en-detalle .filtros { display:none; }
+  /* Número de convenio con la lupa que abre el PDF */
+  .conv { display:flex; align-items:center; gap:8px; }
+  .conv span { min-width:0; overflow-wrap:anywhere; }
+  .lupa-doc { flex:none; width:28px; height:28px; padding:0; display:inline-flex; align-items:center; justify-content:center;
+              border-radius:8px; border:1px solid var(--borde); background:rgba(255,255,255,.12); color:var(--texto); cursor:pointer; }
+  .lupa-doc:hover { background:rgba(255,255,255,.26); }
+  .lupa-doc svg { width:15px; height:15px; pointer-events:none; }
+  .lb iframe.pdf { width:min(94vw, 1000px); height:84vh; aspect-ratio:auto; background:#fff; }
+  .lb-pie a { color:#9cc8ff; margin-left:8px; }
   .btn { background:rgba(255,255,255,.08); color:var(--texto); border:1px solid var(--borde); border-radius:8px;
          padding:5px 10px; font:600 12.5px system-ui,sans-serif; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
   .btn:hover { background:rgba(255,255,255,.16); }
@@ -550,7 +645,9 @@ PLANTILLA = r"""<!doctype html>
   .tarjeta:hover { background:rgba(255,255,255,.10); transform:translateX(-2px); }
   .tarjeta .mini { width:86px; height:64px; border-radius:8px; flex:none; background:#1b2433 center/cover no-repeat;
                    border-left:4px solid var(--c); display:flex; align-items:center; justify-content:center; font-size:22px; }
-  .tarjeta .t { font-weight:650; line-height:1.25; }
+  .tarjeta .t { font-weight:650; line-height:1.25; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+  .m.una { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .claves.fila { flex-direction:row; justify-content:space-between; }
   .tarjeta .m { color:var(--tenue); font-size:12px; margin-top:3px; }
   .mini-barra { height:3px; border-radius:2px; background:rgba(255,255,255,.12); margin-top:6px; overflow:hidden; }
   .mini-barra i { display:block; height:100%; border-radius:2px; }
@@ -645,6 +742,7 @@ PLANTILLA = r"""<!doctype html>
   .escena-m, .veh { pointer-events:none; }
   .escena-m > div, .veh > div { width:100%; height:100%; transition:opacity .35s; filter:drop-shadow(0 3px 4px rgba(0,0,0,.6)); }
   .escena-m svg, .veh svg { width:100%; height:100%; display:block; overflow:visible; }
+  .e-icono { width:calc(56px * var(--k, 1)); height:calc(56px * var(--k, 1)); }
   .e-cinta { width:calc(120px * var(--k, 1)); height:calc(80px * var(--k, 1)); }
   .e-sobre { width:calc(120px * var(--k, 1)); height:calc(100px * var(--k, 1)); }
   .e-valla { width:calc(124px * var(--k, 1)); height:calc(100px * var(--k, 1)); }
@@ -762,8 +860,11 @@ PLANTILLA = r"""<!doctype html>
 
 <button class="btn abrir-panel vidrio" id="b-abrir">☰ Obras</button>
 <div class="panel vidrio">
-  <div class="panel-cab"><span id="volver"></span><b id="panel-tit">Obras</b>
+  <div class="panel-cab">
+    <button class="pest" data-pest="priorizadas">Obras Priorizadas</button>
+    <button class="pest" data-pest="convenios">Obras por Convenio</button>
     <button class="btn" id="b-cerrar" title="Ocultar el panel">✕</button></div>
+  <div class="panel-sub"><span id="volver"></span><b id="panel-tit"></b></div>
   <div class="filtros">
     <select id="f-estado" title="Filtrar por estado"></select>
     <select id="f-distrito" title="Filtrar por distrito"></select>
@@ -792,6 +893,8 @@ msg('streamlit:setFrameHeight', { height: 900 });
 
 const OBRAS = D.obras.features;
 const PORID = Object.fromEntries(OBRAS.map(f => [f.properties.id, f.properties]));
+let PEST = 'priorizadas';      // pestaña activa: 'priorizadas' o 'convenios'
+const delGrupo = g => OBRAS.filter(f => f.properties.grupo === g);
 let sel = null, fondo = D.fondoInicial, animar = true;   // animar: la escena de la obra elegida (según su estado)
 
 // ---------------------------------------------------------------- fondos
@@ -960,7 +1063,11 @@ const ICONO = {
     <rect x="9.8" y="21" width="2.4" height="1.6" fill="#6b7280"/><rect x="51.8" y="21" width="2.4" height="1.6" fill="#6b7280"/>
   </svg>`,
 };
-ICONO.otro = ICONO.neutralizada;
+ICONO.otro = `<svg viewBox="0 0 64 64">
+  <rect x="11" y="14" width="42" height="40" rx="5" fill="#e8edf6"/><path d="M11 19 a5 5 0 0 1 5 -5 h32 a5 5 0 0 1 5 5 v6 H11z" fill="#7c8aa5"/>
+  <rect x="20" y="9" width="4" height="10" rx="2" fill="#4b5870"/><rect x="40" y="9" width="4" height="10" rx="2" fill="#4b5870"/>
+  <circle cx="32" cy="39" r="10" fill="none" stroke="#4b5870" stroke-width="3"/><path d="M32 33 v6 l4 3" fill="none" stroke="#4b5870" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;       // calendario con reloj: pendiente, en aprobación, etc.
 
 // Definiciones compartidas (recortes), una sola vez en la página
 const DEFS_SVG = `<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -1105,7 +1212,7 @@ map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-rig
 
 function pad() {
   const derecha = document.body.classList.contains('sin-panel') ? 50 : 400 + 50;
-  return { top: 120, bottom: 70, left: 60, right: Math.min(derecha, innerWidth * 0.45) };
+  return { top: PEST === 'convenios' ? 170 : 120, bottom: PEST === 'convenios' ? 135 : 70, left: 60, right: Math.min(derecha, innerWidth * 0.45) };
 }
 
 const SECUENCIA = [[0, 4, 3], [0.5, 4, 2.5], [1, 4, 2], [1.5, 4, 1.5], [2, 4, 1], [2.5, 4, 0.5], [3, 4, 0],
@@ -1145,7 +1252,7 @@ function capas() {
   map.addLayer({ id: 'av-centro', type: 'line', source: 'avance', layout: { 'line-cap': 'butt' },
     paint: { 'line-color': '#fde68a', 'line-width': 1.2, 'line-dasharray': [3, 3] } });
   map.addLayer({ id: 'o-ext', type: 'circle', source: 'extremos',
-    paint: { 'circle-radius': 5.5, 'circle-color': ['get', 'color'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
+    paint: { 'circle-radius': ['case', ['==', ['get', 'punto'], 1], 7.5, 5.5], 'circle-color': ['get', 'color'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
   // Capa invisible y ancha para que sea fácil pasar el mouse y hacer clic
   map.addLayer({ id: 'o-hit', type: 'line', source: 'obras', layout: ronda,
     paint: { 'line-color': '#000', 'line-width': 22, 'line-opacity': 0.001 } });
@@ -1232,7 +1339,15 @@ function crearEscena(id) {
   quitarEscena();
   const p = PORID[id], tramos = (CAM[id] || []).filter(k => k.len);
   ESC = { id, tipo: p.tipo, t0: tiempo(), grupos: [], unicos: [] };
-  if (!tramos.length) return;
+  if (!tramos.length || p.tipo === 'otro') {         // obra puntual o estado sin escena: un dibujo fijo por punto o tramo
+    const [html, clase] = p.tipo === 'neutralizada' ? [ESCENA.valla, 'e-valla'] : p.tipo === 'licitacion' ? [ESCENA.sobre, 'e-sobre'] : [ICONO[p.tipo], 'e-icono'];
+    ESC.unicos = (CAM[id] || []).map(cam => {
+      const m = marcador(html, 'escena-m ' + clase, 'bottom', [0, -8]);
+      m.mk.setLngLat(puntoEn(cam, cam.len / 2)).addTo(map);
+      return m;
+    });
+    return;
+  }
   const oculto = (m, ll) => { m.inner.style.opacity = 0; m.mk.setLngLat(ll).addTo(map); return m; };
   if (p.tipo === 'ejecucion') {                      // un tren en cada tramo
     ESC.grupos = tramos.map(cam => ({ cam, maq: TREN.map(t => oculto(marcador(SVG[t], 'maq'), cam.c[0])) }));
@@ -1340,17 +1455,29 @@ function marcar(id) {
   hoverId = id;
   if (id != null) map.setFeatureState({ source: 'obras', id }, { hover: true });
 }
-map.on('mousemove', 'o-hit', e => {
-  const p = e.features[0].properties;
+for (const capa of ['o-hit', 'o-ext']) {      // la línea y los extremos (o el punto, en obras puntuales)
+map.on('mousemove', capa, e => {
+  const p = PORID[e.features[0].properties.id];
   marcar(p.id); map.getCanvas().style.cursor = 'pointer';
-  tip.innerHTML = `<b>${esc(p.obra)}</b><br>${esc(p.ruta_etq)}${p.n_tramos > 1 ? ` (${p.n_tramos} tramos)` : ''} · ${num(p.km)} km · ` +
+  tip.innerHTML = `<b>${esc(p.obra)}</b><br>${esc(p.ruta_etq)}${p.n_tramos > 1 && p.grupo !== 'convenios' ? ` (${cuantos(p)})` : ''} · ${largo(p)} · ` +
     `<span style="color:${p.color};font-weight:700">${esc(p.estado)}</span>` +
     (p.avance == null ? '' : ` · ${num(p.avance, 1)} %`);
   tip.style.left = (e.point.x + 14) + 'px'; tip.style.top = (e.point.y + 12) + 'px'; tip.style.display = 'block';
 });
-map.on('mouseleave', 'o-hit', () => { marcar(null); map.getCanvas().style.cursor = ''; tip.style.display = 'none'; });
-map.on('click', 'o-hit', e => elegir(e.features[0].properties.id));
+map.on('mouseleave', capa, () => { marcar(null); map.getCanvas().style.cursor = ''; tip.style.display = 'none'; });
+map.on('click', capa, e => { if (e.originalEvent.elegida) return; e.originalEvent.elegida = true; elegir(e.features[0].properties.id); });
+}
 
+const esPuntual = p => (D.tramos[p.id] || []).every(t => t.puntual);
+const cuantos = p => p.n_tramos + (esPuntual(p) ? ' puntos' : ' tramos');
+// Convenios: sin longitud, sólo progresivas
+function largo(p) {
+  if (p.grupo !== 'convenios') return num(p.km) + ' km';
+  if (p.n_tramos > 1) return cuantos(p);
+  const t = D.tramos[p.id][0];
+  return prog(t.prog_ini) + (t.puntual ? '' : ' a ' + prog(t.prog_fin));
+}
+const kmTotal = () => PEST === 'convenios' ? '' : ` · ${num(VISIBLES.reduce((s, f) => s + (f.properties.km || 0), 0))} km`;
 function caja(ids) {
   let c = null;
   for (const id of ids) for (const k of CAM[id] || []) for (const [x, y] of k.c) {
@@ -1364,8 +1491,8 @@ function encuadrar(ids, maxZoom) {
 }
 $('b-todo').onclick = () => { elegir(null); encuadrar(VISIBLES.map(f => f.properties.id), 8); };
 function vistaInicial() {          // sin filtros: la vista de Córdoba; con filtros: las obras filtradas
-  if (D.vistaInicial && !FIL.estado && !FIL.distrito) map.fitBounds(D.vistaInicial, { padding: pad(), duration: 1400, essential: true });
-  else if (VISIBLES.length) encuadrar(VISIBLES.map(f => f.properties.id), 8);
+  if (PEST === 'priorizadas' && D.vistaInicial && !FIL.estado && !FIL.distrito) map.fitBounds(D.vistaInicial, { padding: pad(), duration: 1400, essential: true });
+  else if (VISIBLES.length) encuadrar(VISIBLES.map(f => f.properties.id), PEST === 'convenios' ? 12 : 8);
 }
 
 // ---------------------------------------------------------------- panel
@@ -1406,10 +1533,10 @@ function llenarAnillo(color) {      // se llenan de a uno, como una carga
 // ---------------------------------------------------------------- lista de obras
 function lista() {
   pararTL();
-  $('volver').innerHTML = ''; $('panel-tit').textContent = 'Obras';
-  const km = VISIBLES.reduce((s, f) => s + (f.properties.km || 0), 0);
+  document.body.classList.remove('en-detalle');
+  const conv = PEST === 'convenios';
   let h = VISIBLES.length
-    ? `<p class="resumen">${VISIBLES.length} obras · ${num(km)} km · elegí una para ver su animación y su avance</p>`
+    ? `<p class="resumen">${VISIBLES.length} obras${kmTotal()} · ${conv ? 'elegí una para ver sus datos' : 'elegí una para ver su animación y su avance'}</p>`
     : '<p class="vacio">Ninguna obra con esos filtros.</p>';
   for (const f of VISIBLES) {
     const p = f.properties, docs = D.media[p.id] || [];
@@ -1417,15 +1544,68 @@ function lista() {
     h += `<div class="tarjeta" data-id="${p.id}" style="--c:${p.color}">
       <div class="mini" style="${ult ? `background-image:url('${esc(ult.thumb)}')` : ''}">${ult ? '' : ICONO[p.tipo] || ICONO.otro}</div>
       <div style="flex:1;min-width:0"><div class="t">${esc(p.obra)}</div>
-        <div class="m">${esc(p.ruta_etq)} · ${num(p.km)} km${p.n_tramos > 1 ? ` · ${p.n_tramos} tramos` : ''} · <b style="color:${p.color}">${esc(p.estado)}</b></div>
+        <div class="m">${esc(p.ruta_etq)} · ${largo(p)}${p.n_tramos > 1 && !conv ? ` · ${cuantos(p)}` : ''} · <b style="color:${p.color}">${esc(p.estado)}</b></div>
+        ${conv ? `<div class="m una">${esc(p.distrito)}</div><div class="m una" title="${esc(p.convenio)}">${esc(p.convenio || 'Convenio s/d')}</div>` : `
         <div class="m">${p.avance == null ? 'Avance s/d' : 'Avance ' + num(p.avance, 1) + ' %'} · 🖼 ${p.n_docs}${p.ultima ? ' · últ. ' + fechaCorta(p.ultima) : ''}</div>
-        <div class="mini-barra"><i style="width:${Math.max(0, Math.min(100, p.avance || 0))}%;background:${p.color}"></i></div></div></div>`;
+        <div class="mini-barra"><i style="width:${Math.max(0, Math.min(100, p.avance || 0))}%;background:${p.color}"></i></div>`}</div></div>`;
   }
   $('cuerpo').innerHTML = h;
+  activarLupas();
   document.querySelectorAll('.tarjeta').forEach(t => {
     const id = +t.dataset.id;
     t.onclick = () => elegir(id);
     t.onmouseenter = () => marcar(id); t.onmouseleave = () => marcar(null);
+  });
+}
+
+// ---------------------------------------------------------------- documento del convenio (lupa)
+function botonDoc(p) {
+  return !p.doc_link ? '' : `<button class="lupa-doc" data-doc="${p.id}" title="Ver el convenio (PDF)" aria-label="Ver el convenio ${esc(p.convenio)} en PDF">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="6.7" cy="6.7" r="4.7"/><path d="M10.3 10.3 L14.4 14.4"/></svg></button>`;
+}
+function activarLupas() {
+  document.querySelectorAll('.lupa-doc').forEach(b => b.onclick = e => { e.stopPropagation(); abrirDoc(+b.dataset.doc); });
+}
+function abrirDoc(id) {
+  const p = PORID[id];
+  pararTL();
+  LB = { items: [{ pdf: true, embed: p.doc_embed, link: p.doc_link, titulo: p.convenio }], i: 0 };
+  mostrar(); $('lb').classList.add('on');
+}
+const prog = v => v == null ? '–' : 'Km ' + (+v).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function detalleConvenio(p, tramos) {
+  const varios = tramos.length > 1, t0 = tramos[0] || {}, puntos = esPuntual(p);
+  const iguales = tramos.every(t => t.tramo === t0.tramo), dato = v => esc(v || '–');
+  const rectas = tramos.filter(t => t.trazado === 'recta').map(t => t.sigla + ' ' + t.ruta_txt);
+  const clave = (k, v) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`;
+  return `<div><span class="chip" style="background:${p.color};color:#111">${esc(p.estado || 'Sin estado')}</span>
+      <span class="chip">${esc(p.ruta_etq)}</span></div>
+    <div class="det-titulo">${esc(p.obra)}</div>
+    <div class="resumen-obra"><div class="claves fila">
+      ${varios ? clave(puntos ? 'Puntos' : 'Tramos', tramos.length) : clave('Prog. Inicial:', prog(t0.prog_ini)) + clave('Prog. Final:', prog(t0.prog_fin))}</div></div>
+    <table class="datos">${datoFila('Distrito', dato(p.distrito))}${datoFila('Ruta', esc(p.ruta_etq))}
+      ${datoFila('Tipo de obra:', dato(p.tipo_obra))}${iguales ? datoFila('Tramo', dato(p.tramo)) : ''}
+      ${datoFila('Tipo de convenio', dato(p.tipo_convenio))}
+      ${datoFila('Último convenio', `<div class="conv"><span>${dato(p.convenio)}</span>${botonDoc(p)}</div>`)}
+      ${datoFila('Estado', p.estado ? `<span class="punto" style="background:${p.color}"></span>${esc(p.estado)}` : '')}
+      ${rectas.length ? datoFila('Trazado', `línea recta en ${esc([...new Set(rectas)].join(', '))} (no se pudo trazar sobre la red)`) : ''}</table>
+    ${varios ? `<div class="tl-tit"><b>${puntos ? 'Puntos' : 'Tramos'}</b><span>${cuantos(p)} · tocá uno para verlo</span></div>
+      <div class="tramos">${tramos.map((t, k) => `<div class="tramo-it" data-k="${k}" style="--c:${p.color}">
+        <div class="tramo-cab"><span class="chip">${esc(t.sigla + ' ' + t.ruta_txt)}</span></div>
+        ${iguales || !t.tramo ? '' : `<div class="tramo-t">${esc(t.tramo)}</div>`}
+        <div class="tramo-s">Prog. Inicial: ${prog(t.prog_ini)}${t.puntual ? '' : ` · Prog. Final: ${prog(t.prog_fin)}`}</div></div>`).join('')}</div>` : ''}
+    <div id="avance-img"></div>`;
+}
+function activarTramos(id) {                                  // tocar un tramo lo encuadra
+  document.querySelectorAll('.tramo-it').forEach(el => {
+    const cam = CAM[id][+el.dataset.k];
+    el.onclick = () => {
+      document.querySelectorAll('.tramo-it').forEach(x => x.classList.toggle('on', x === el));
+      if (!cam) return;
+      const xs = cam.c.map(c => c[0]), ys = cam.c.map(c => c[1]);
+      map.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]],
+                    { padding: pad(), maxZoom: PEST === 'convenios' ? 15 : 12, duration: 1200, essential: true });
+    };
   });
 }
 
@@ -1435,8 +1615,19 @@ function detalle(id) {
   const p = PORID[id], docs = D.media[id] || [];
   $('volver').innerHTML = '<button class="btn" id="b-volver" title="Volver a la lista">‹</button>';
   $('b-volver').onclick = () => { elegir(null); vistaInicial(); };
+  document.body.classList.add('en-detalle');
+  $('cuerpo').scrollTop = 0;
+  const tramos = D.tramos[id] || [];
+  if (p.grupo === 'convenios') {
+    $('panel-tit').textContent = `Convenio · ID OBRA ${p.id_vis}`;
+    $('cuerpo').innerHTML = detalleConvenio(p, tramos);
+    activarLupas();
+    activarTramos(id);
+    lineaTiempo(id, p, docs);
+    return;
+  }
   $('panel-tit').textContent = `ID SIGO ${id}`;
-  const fin = finObra(p), tramos = D.tramos[id] || [], varios = tramos.length > 1;
+  const fin = finObra(p), varios = tramos.length > 1;
   const rectas = tramos.filter(t => t.trazado === 'recta').map(t => t.sigla + ' ' + (t.ruta_txt || t.ruta));
   let h = `<div><span class="chip" style="background:${p.color};color:#111">${esc(p.estado || 'Sin estado')}</span>
              <span class="chip">${esc(p.ruta_etq)}</span></div>
@@ -1459,16 +1650,7 @@ function detalle(id) {
         ${t.tramo ? `<div class="tramo-t">${esc(t.tramo)}</div>` : ''}${t.seccion ? `<div class="tramo-s">${esc(t.seccion)}</div>` : ''}</div>`).join('')}</div>` : ''}
     <div id="avance-img"></div>`;
   $('cuerpo').innerHTML = h;
-  document.querySelectorAll('.tramo-it').forEach(el => {       // encuadrar un tramo
-    const cam = CAM[id][+el.dataset.k];
-    el.onclick = () => {
-      document.querySelectorAll('.tramo-it').forEach(x => x.classList.toggle('on', x === el));
-      if (!cam) return;
-      const xs = cam.c.map(c => c[0]), ys = cam.c.map(c => c[1]);
-      map.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]],
-                    { padding: pad(), maxZoom: 12, duration: 1200, essential: true });
-    };
-  });
+  activarTramos(id);
   llenarAnillo(p.color);
   lineaTiempo(id, p, docs);
 }
@@ -1564,7 +1746,7 @@ function elegir(id) {
   if (id == null) { lista(); return; }
   document.body.classList.remove('sin-panel');
   detalle(id);
-  encuadrar([id], 11);
+  encuadrar([id], PEST === 'convenios' ? 15 : 11);        // los convenios incluyen tramos muy cortos
 }
 $('b-cerrar').onclick = () => { document.body.classList.add('sin-panel'); };
 $('b-abrir').onclick = () => { document.body.classList.remove('sin-panel'); };
@@ -1574,6 +1756,12 @@ let LB = null;
 function abrir(id, i) { pararTL(); LB = { items: D.media[id] || [], i }; mostrar(); $('lb').classList.add('on'); }
 function mostrar() {
   const { items, i } = LB, it = items[i];
+  if (it.pdf) {                                         // PDF del convenio
+    $('lb-medio').innerHTML = `<iframe class="pdf" src="${esc(it.embed)}" title="${esc(it.titulo)}" allow="fullscreen" allowfullscreen></iframe>`;
+    $('lb-pie').innerHTML = `<b>${esc(it.titulo)}</b><a href="${esc(it.link)}" target="_blank" rel="noopener">Abrir en Drive ↗</a>`;
+    $('lb-ant').style.visibility = $('lb-sig').style.visibility = 'hidden';
+    return;
+  }
   // El visor de Drive (/preview) muestra tanto imágenes como videos
   $('lb-medio').innerHTML = it.embed
     ? `<iframe src="${esc(it.embed)}" allow="autoplay; fullscreen" allowfullscreen></iframe>`
@@ -1595,19 +1783,18 @@ addEventListener('keydown', e => {
 });
 
 // ---------------------------------------------------------------- cabecera
-$('titulo').textContent = D.titulo;
 // ---------------------------------------------------------------- filtros (estado y distrito)
 // Cada desplegable sólo ofrece valores que tienen alguna obra (teniendo en cuenta el otro filtro).
 const FIL = { estado: '', distrito: '' };
-const pasa = (p, f = FIL) => (!f.estado || p.estado_ley === f.estado) && (!f.distrito || p.distrito === f.distrito);
-let VISIBLES = OBRAS;
+const pasa = (p, f = FIL) => (!f.estado || p.estado_ley === f.estado) && (!f.distrito || p.distrito.split(' / ').includes(f.distrito));
+let VISIBLES = delGrupo(PEST);
 const ORDEN_ESTADO = D.estados.map(e => e[0]);
 
 function conteo(campo, filtro) {
   const m = new Map();
-  for (const f of OBRAS) {
+  for (const f of delGrupo(PEST)) {
     const p = f.properties, v = p[campo];
-    if (v && pasa(p, filtro)) m.set(v, (m.get(v) || 0) + 1);
+    if (v && pasa(p, filtro)) for (const x of campo === 'distrito' ? v.split(' / ') : [v]) m.set(x, (m.get(x) || 0) + 1);
   }
   return m;
 }
@@ -1628,19 +1815,25 @@ function opciones() {
 }
 function filtroMapa() {
   if (!map.getLayer('o-base')) return;
-  const todas = VISIBLES.length === OBRAS.length;
-  const f = todas ? null : ['in', ['get', 'id'], ['literal', VISIBLES.map(o => o.properties.id)]];
+  const f = ['in', ['get', 'id'], ['literal', VISIBLES.map(o => o.properties.id)]];
   for (const capa of ['o-halo', 'o-base', 'o-flujo', 'o-ext', 'o-hit']) if (map.getLayer(capa)) map.setFilter(capa, f);
+  // red de contexto: sólo las rutas de la pestaña activa
+  const rutas = [...new Set(delGrupo(PEST).flatMap(o => (D.tramos[o.properties.id] || []).map(t => t.ruta)))];
+  if (map.getLayer('red')) map.setFilter('red', ['in', ['get', 'ruta'], ['literal', rutas]]);
 }
 function cabecera() {
-  const km = VISIBLES.reduce((s, f) => s + (f.properties.km || 0), 0);
-  const n = VISIBLES.length === OBRAS.length ? `${OBRAS.length} obras` : `${VISIBLES.length} de ${OBRAS.length} obras`;
-  $('sub').textContent = `${n} · ${num(km)} km`;
+  const total = delGrupo(PEST).length;
+  const n = VISIBLES.length === total ? `${total} obras` : `${VISIBLES.length} de ${total} obras`;
+  $('titulo').textContent = D.titulos[PEST];
+  const hay = new Set(delGrupo(PEST).map(f => f.properties.estado_ley));
+  $('leyenda').innerHTML = D.estados.filter(([a], k) => hay.has(a) || (PEST === 'priorizadas' && k < D.nFijos))
+    .map(([a, c]) => `<span><i style="background:${c}"></i>${esc(a)}</span>`).join('');
+  $('sub').textContent = n + kmTotal();
 }
 function filtrar() {
   vistaTocada = true;
   opciones();
-  VISIBLES = OBRAS.filter(f => pasa(f.properties));
+  VISIBLES = delGrupo(PEST).filter(f => pasa(f.properties));
   filtroMapa();
   cabecera();
   elegir(null);                                       // vuelve a la lista con el resultado
@@ -1649,10 +1842,25 @@ function filtrar() {
 $('f-estado').onchange = e => { FIL.estado = e.target.value; filtrar(); };
 $('f-distrito').onchange = e => { FIL.distrito = e.target.value; filtrar(); };
 $('f-limpiar').onclick = () => { FIL.estado = ''; FIL.distrito = ''; filtrar(); };
+// ---------------------------------------------------------------- pestañas
+function marcarPest() {
+  document.querySelectorAll('.pest').forEach(b => {
+    b.classList.toggle('on', b.dataset.pest === PEST);
+    b.setAttribute('aria-pressed', b.dataset.pest === PEST);
+  });
+}
+document.querySelectorAll('.pest').forEach(b => b.onclick = () => {
+  if (b.dataset.pest === PEST && sel == null) return;   // con una obra abierta, la pestaña vuelve a la lista
+  if (b.dataset.pest !== PEST) { PEST = b.dataset.pest; FIL.estado = ''; FIL.distrito = ''; }
+  marcarPest();
+  $('cuerpo').scrollTop = 0;
+  filtrar();
+});
+marcarPest();
 opciones();
 
 cabecera();
-$('leyenda').innerHTML = D.estados.map(([a, c]) => `<span><i style="background:${c}"></i>${esc(a)}</span>`).join('');
+
 lista();
 new ResizeObserver(() => map.resize()).observe(document.body);
 </script></body></html>"""
@@ -1661,7 +1869,7 @@ new ResizeObserver(() => map.resize()).observe(document.body);
 def componente_visor(D, firma):
     """Escribe el HTML del visor con los datos (una vez por versión de datos) y declara el componente."""
     O = D['O']
-    huella = hashlib.md5((repr(firma) + PLANTILLA + MAPA_OSCURO_URL + MAPA_CLARO_URL + MAPLIBRE_URL + FONDO_INICIAL +
+    huella = hashlib.md5((repr(firma) + PLANTILLA + MAPA_OSCURO_URL + MAPA_CLARO_URL + MAPLIBRE_URL + FONDO_INICIAL + TITULO + TITULO_CONVENIOS +
                           O.drop(columns='geometry').to_json() + json.dumps(D['caminos'])).encode()).hexdigest()[:10]
     carpeta = os.path.join(tempfile.gettempdir(), f'visor_obras_{huella}')
     index = os.path.join(carpeta, 'index.html')
@@ -1670,8 +1878,8 @@ def componente_visor(D, firma):
         extremos = []
         for _, r in O.iterrows():
             for c in D['caminos'][int(r['id'])]:          # inicio y fin de cada tramo
-                for xy in (c[0], c[-1]):
-                    extremos.append({'type': 'Feature', 'properties': {'id': int(r['id']), 'color': r['color']},
+                for xy in (c[:1] if len(c) == 1 else (c[0], c[-1])):      # una obra puntual tiene un solo punto
+                    extremos.append({'type': 'Feature', 'properties': {'id': int(r['id']), 'color': r['color'], 'punto': int(len(c) == 1)},
                                      'geometry': {'type': 'Point', 'coordinates': xy}})
         props = [c for c in O.columns if c != 'geometry']
         datos = {
@@ -1682,9 +1890,10 @@ def componente_visor(D, firma):
             'media': {str(i): D['docs'].get(i, []) for i in O['id']},
             'red': json.loads(D['red'].to_json(drop_id=True)) if D['red'] is not None else None,
             'prov': json.loads(D['prov'].to_json(drop_id=True)) if D['prov'] is not None else None,
-            'estados': D['estados'],
+            'estados': D['estados'], 'nFijos': ESTADOS_PRIORIZADAS,
             'limites': [[float(caja[0]), float(caja[1])], [float(caja[2]), float(caja[3])]], 'vistaInicial': VISTA_INICIAL,
-            'mapaOscuroUrl': MAPA_OSCURO_URL, 'mapaClaroUrl': MAPA_CLARO_URL, 'fondoInicial': FONDO_INICIAL, 'titulo': TITULO,
+            'mapaOscuroUrl': MAPA_OSCURO_URL, 'mapaClaroUrl': MAPA_CLARO_URL, 'fondoInicial': FONDO_INICIAL,
+            'titulos': {'priorizadas': TITULO, 'convenios': TITULO_CONVENIOS},
         }
         os.makedirs(carpeta, exist_ok=True)
         tmp = index + '.tmp'
@@ -1781,8 +1990,8 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 if not PATH_BASE:
-    st.error('No encontré **obras_priorizadas.gpkg**. Ejecutá antes el notebook *generar_base_obras* '
-             'y revisá que la base esté en alguna de estas carpetas:\n\n' + '\n'.join(f'- `{c}`' for c in CARPETAS))
+    st.error('No encontré **obras_version_final.gpkg**. Ejecutá la celda 2 (Base de datos) '
+             'y revisá que la base esté en:\n\n' + '\n'.join(f'- `{c}`' for c in CARPETAS_BASE))
     st.stop()
 
 try:
